@@ -62,6 +62,7 @@ enum EmulationRequest {
     TakeLocalOwnership,
     Release(SocketAddr),
     ChangePort(u16),
+    PruneUnauthorized,
     Terminate,
 }
 
@@ -109,6 +110,10 @@ impl Emulation {
         self.request_tx
             .send(EmulationRequest::ChangePort(port))
             .expect("channel closed")
+    }
+
+    pub(crate) fn prune_unauthorized(&self) {
+        let _ = self.request_tx.send(EmulationRequest::PruneUnauthorized);
     }
 
     pub(crate) async fn event(&mut self) -> EmulationEvent {
@@ -163,10 +168,11 @@ impl ListenTask {
                                 }
                             }
                             ProtoEvent::Leave(_) => {
-                                ownership.leave(addr);
-                                self.emulation_proxy.remove(addr);
-                                self.event_tx.send(EmulationEvent::IncomingControlInactive).expect("channel closed");
-                                self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                                if ownership.leave(addr) {
+                                    self.emulation_proxy.remove(addr);
+                                    self.event_tx.send(EmulationEvent::IncomingControlInactive).expect("channel closed");
+                                    self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                                }
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
                             ProtoEvent::Input(event) => {
@@ -189,6 +195,16 @@ impl ListenTask {
                             .is_none_or(|i| i.elapsed() >= Duration::from_secs(2)) {
                                 self.event_tx.send(EmulationEvent::ConnectionAttempt { fingerprint }).expect("channel closed");
                             }
+                    }
+                    Some(ListenEvent::Disconnected { addr }) => {
+                        last_response.remove(&addr);
+                        if ownership.leave(addr) {
+                            self.emulation_proxy.remove(addr);
+                            self.event_tx.send(EmulationEvent::IncomingControlInactive).expect("channel closed");
+                            self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
+                        } else {
+                            self.emulation_proxy.remove(addr);
+                        }
                     }
                     None => break
                 }}
@@ -225,13 +241,18 @@ impl ListenTask {
                         let result = self.listener.port_changed().await;
                         self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
                     }
+                    EmulationRequest::PruneUnauthorized => {
+                        self.listener.prune_unauthorized().await;
+                    }
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
-                            ownership.leave(addr);
+                            if ownership.leave(addr) {
+                                self.event_tx.send(EmulationEvent::IncomingControlInactive).expect("channel closed");
+                            }
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
@@ -347,13 +368,20 @@ impl EmulationTask {
             if self.exit_requested.get() {
                 break;
             }
-            // wait for reenable request
+            // wait for reenable request or retry after backoff
+            let retry = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(retry);
             loop {
-                match self.request_rx.recv().await.expect("channel closed") {
-                    ProxyRequest::Reenable => break,
-                    ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                tokio::select! {
+                    req = self.request_rx.recv() => match req.expect("channel closed") {
+                        ProxyRequest::Reenable => break,
+                        ProxyRequest::Terminate => return,
+                        ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
+                        ProxyRequest::Remove(addr) => {
+                            self.handles.remove(&addr);
+                        }
+                    },
+                    _ = &mut retry => break,
                 }
             }
         }
@@ -502,8 +530,8 @@ impl PointerOwnership {
             EnterDisposition::Repeat
         }
     }
-    fn leave(&mut self, addr: SocketAddr) {
-        self.incoming.remove(&addr);
+    fn leave(&mut self, addr: SocketAddr) -> bool {
+        self.incoming.remove(&addr)
     }
     fn accepts(&self, addr: SocketAddr) -> bool {
         self.incoming.contains(&addr)

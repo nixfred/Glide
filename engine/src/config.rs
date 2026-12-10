@@ -355,14 +355,7 @@ impl Config {
             fs::write(&config_path, default_toml)?;
         }
 
-        let config_toml = match ConfigToml::new(&config_path) {
-            Err(e) => {
-                log::warn!("{config_path:?}: {e}");
-                log::warn!("Continuing without config file ...");
-                None
-            }
-            Ok(c) => Some(c),
-        };
+        let config_toml = Some(ConfigToml::new(&config_path)?);
 
         // --cert-path <file> overrules default location
         let cert_path = args
@@ -404,8 +397,16 @@ impl Config {
 
     pub async fn changed(&mut self) -> Result<(), notify::Error> {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
+            let Some(event) = self.watch_rx.recv().await else {
+                return Ok(());
+            };
+            let event = match event {
+                Ok(event) => event,
+                Err(e) => {
+                    log::warn!("filesystem watcher error: {e}");
+                    continue;
+                }
+            };
             if event.paths.contains(&self.config_path)
                 && matches!(
                     event.kind,
@@ -527,7 +528,7 @@ impl Config {
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
-        log::info!("reading config from {:?}", &self.config_path);
+        log::info!("reading config from {:?}", self.config_path);
 
         let current_config = fs::read_to_string(&self.config_path)?;
         let current_config = match current_config.parse::<DocumentMut>() {
@@ -552,10 +553,17 @@ impl Config {
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
-        log::info!("writing config to {:?}", &self.config_path);
+        log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
-        let new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");
+        let mut new_config = toml_edit::ser::to_string_pretty(&new_config).expect("config");
+        if fs::read_to_string(self.config_path())
+            .is_ok_and(|existing| existing.contains("Managed by Omarchy Glide"))
+        {
+            new_config = format!(
+                "# Managed by Omarchy Glide; use the Glide layout editor.\n{new_config}"
+            );
+        }
 
         /*
          * TODO merge with current config file to preserve comments

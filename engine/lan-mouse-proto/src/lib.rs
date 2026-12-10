@@ -21,6 +21,9 @@ pub enum ProtocolError {
     /// position type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
+    /// buffer shorter than required for the event type
+    #[error("truncated protocol message")]
+    Truncated,
 }
 
 /// Position of a client
@@ -124,11 +127,10 @@ impl ProtoEvent {
     }
 }
 
-impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
+impl TryFrom<&[u8]> for ProtoEvent {
     type Error = ProtocolError;
 
-    fn try_from(buf: [u8; MAX_EVENT_SIZE]) -> Result<Self, Self::Error> {
-        let mut buf = &buf[..];
+    fn try_from(mut buf: &[u8]) -> Result<Self, Self::Error> {
         let event_type = decode_u8(&mut buf)?;
         match EventType::try_from(event_type)? {
             EventType::PointerMotion => {
@@ -175,6 +177,14 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
             EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
         }
+    }
+}
+
+impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
+    type Error = ProtocolError;
+
+    fn try_from(buf: [u8; MAX_EVENT_SIZE]) -> Result<Self, Self::Error> {
+        Self::try_from(&buf[..])
     }
 }
 
@@ -248,6 +258,9 @@ macro_rules! decode_impl {
     ($t:ty) => {
         paste! {
             fn [<decode_ $t>](data: &mut &[u8]) -> Result<$t, ProtocolError> {
+                if data.len() < size_of::<$t>() {
+                    return Err(ProtocolError::Truncated);
+                }
                 let (int_bytes, rest) = data.split_at(size_of::<$t>());
                 *data = rest;
                 Ok($t::from_be_bytes(int_bytes.try_into().unwrap()))
@@ -280,3 +293,32 @@ encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
 encode_impl!(f64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_truncated_payloads() {
+        assert!(matches!(
+            ProtoEvent::try_from(&[][..]),
+            Err(ProtocolError::Truncated)
+        ));
+        assert!(matches!(
+            ProtoEvent::try_from(&[EventType::PointerMotion as u8, 0, 1, 2][..]),
+            Err(ProtocolError::Truncated)
+        ));
+        assert!(matches!(
+            ProtoEvent::try_from(&[EventType::Leave as u8, 0, 1][..]),
+            Err(ProtocolError::Truncated)
+        ));
+    }
+
+    #[test]
+    fn roundtrips_encoded_slice_lengths() {
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        assert!(matches!(ProtoEvent::try_from(&buf[..len]), Ok(ProtoEvent::Ping)));
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Leave(7).into();
+        assert!(matches!(ProtoEvent::try_from(&buf[..len]), Ok(ProtoEvent::Leave(7))));
+    }
+}

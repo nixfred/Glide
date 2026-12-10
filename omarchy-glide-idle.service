@@ -1,15 +1,15 @@
 [Unit]
-Description=Keep the Omarchy idle saver off while Glide is installed
-PartOf=omarchy-glide.service
+Description=Keep the Omarchy idle saver off while Glide is running
+BindsTo=omarchy-glide.service
 After=omarchy-glide.service graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'while systemctl --user is-active --quiet omarchy-glide.service; do omarchy-shell idle disable >/dev/null 2>&1 || true; sleep 20; done'
-ExecStopPost=/bin/sh -c 'omarchy-shell idle enable >/dev/null 2>&1 || true'
+ExecStart=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lan-mouse-socket.sock"; while systemctl --user is-active --quiet omarchy-glide.service; do if [ -S "$sock" ]; then if omarchy-shell idle disable >/dev/null 2>&1; then : > "$flag"; fi; sleep 20; else sleep 2; fi; done'
+ExecStopPost=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; if [ -f "$flag" ]; then rm -f "$flag"; omarchy-shell idle enable >/dev/null 2>&1 || true; fi'
 Restart=on-failure
 RestartSec=3
 UMask=0077
 
 [Install]
-WantedBy=graphical-session.target
+WantedBy=omarchy-glide.service

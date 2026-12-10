@@ -2,96 +2,211 @@
 """Publish and discover only on physical private LANs while the user is active."""
 import json
 import re
+import signal
 import time
 import dbus
 import dbus.mainloop.glib
 from gi.repository import GLib
-from glide_network import CONFIG, atomic, identity, interfaces, on_lan, session_active
+from glide_network import CONFIG, atomic, identity, interfaces, on_lan
 
 TYPE = '_omarchy-glide._udp'
 PATH = '/'
 API = 'org.freedesktop.Avahi'
+AVAHI_LOOKUP_RESULT_OUR_OWN = 4
+AVAHI_ENTRY_GROUP_COLLISION = 3
+AVAHI_ENTRY_GROUP_FAILURE = 4
+MAX_DISCOVERED = 64
+
+
+class DiscoveryDaemon:
+    def __init__(self, bus):
+        self.bus = bus
+        self.server = None
+        self.groups = []
+        self.browsers = []
+        self.devices = {}
+        self.signature = None
+        self.own = None
+        self.links = []
+
+    def _connect_server(self):
+        if self.server is None:
+            self.server = dbus.Interface(self.bus.get_object(API, PATH), API + '.Server')
+        return self.server
+
+    def clear_registrations(self):
+        for group in self.groups:
+            try:
+                group.Reset()
+                group.Free()
+            except dbus.DBusException:
+                pass
+        for browser in self.browsers:
+            try:
+                browser.Free()
+            except dbus.DBusException:
+                pass
+        self.groups.clear()
+        self.browsers.clear()
+        self.devices.clear()
+
+    def on_name_owner_changed(self, name, _old_owner, new_owner):
+        if name != API:
+            return
+        self.clear_registrations()
+        self.server = None
+        self.signature = None
+        self.save()
+        if new_owner:
+            self.refresh()
+
+    def on_group_state_changed(self, state, error):
+        if int(state) in (AVAHI_ENTRY_GROUP_COLLISION, AVAHI_ENTRY_GROUP_FAILURE):
+            print(f'Avahi entry group reset (state={state}): {error}', flush=True)
+            self.signature = None
+
+    def save(self):
+        primary_links = self.links[:1]
+        unique = {}
+        for device in self.devices.values():
+            if not self.own or device['id'] == self.own['id'] or not on_lan(device['ip'], primary_links):
+                continue
+            # Do not let a later forged advertisement overwrite an existing peer id at another IP.
+            if device['id'] in unique and unique[device['id']]['ip'] != device['ip']:
+                continue
+            unique[device['id']] = device
+            if len(unique) >= MAX_DISCOVERED:
+                break
+        atomic(CONFIG / 'discovery.json', json.dumps({'updated': time.time(), 'devices': list(unique.values())}))
+
+    def found(self, index, protocol, name, kind, domain, flags):
+        if int(flags) & AVAHI_LOOKUP_RESULT_OUR_OWN:
+            return
+        try:
+            server = self._connect_server()
+            resolved = server.ResolveService(index, protocol, name, kind, domain, 0, 0, timeout=3)
+            _, _, _, _, _, _hostname, address_protocol, address, port, txt, _ = resolved
+            primary_links = self.links[:1]
+            if int(address_protocol) != 0 or int(port) != 4242 or not on_lan(str(address), primary_links):
+                return
+            fields = {}
+            for item in txt:
+                value = bytes(item).decode('utf-8', errors='strict')
+                if '=' in value:
+                    key, value = value.split('=', 1)
+                    fields[key] = value
+            if fields.get('v') != '1' or fields.get('session') != 'active':
+                return
+            fp = fields.get('fp', '')
+            if not re.fullmatch(r'(?:[0-9a-f]{2}:){31}[0-9a-f]{2}', fp):
+                return
+            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}', fields.get('host', '')):
+                return
+            if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', fields.get('user', '')):
+                return
+            key = (int(index), str(name), str(domain))
+            if key not in self.devices and len(self.devices) >= MAX_DISCOVERED:
+                return
+            self.devices[key] = {
+                'id': fp.replace(':', '')[:32],
+                'name': fields['host'],
+                'user': fields['user'],
+                'fingerprint': fp,
+                'ip': str(address),
+                'active': True,
+                'version': 1,
+            }
+            self.save()
+        except Exception as error:
+            print('Ignored discovery response: ' + str(error), flush=True)
+
+    def removed(self, index, protocol, name, kind, domain, flags):
+        self.devices.pop((int(index), str(name), str(domain)), None)
+        self.save()
+
+    def refresh(self):
+        group = None
+        try:
+            self.links = interfaces()
+            self.own = identity(self.links)
+            primary = self.links[0] if self.links else None
+            current = (
+                self.own['active'],
+                (primary['index'], primary['ip'], primary['network']) if primary else None,
+                self.own['fingerprint'],
+                self.own['name'],
+                self.own['user'],
+            )
+            if current != self.signature:
+                self.clear_registrations()
+                if self.own['active'] and primary:
+                    server = self._connect_server()
+                    # Advertise and browse only on the interface the sharing daemon binds to.
+                    group = dbus.Interface(self.bus.get_object(API, server.EntryGroupNew()), API + '.EntryGroup')
+                    group.connect_to_signal('StateChanged', self.on_group_state_changed)
+                    txt = [
+                        'v=1',
+                        'session=active',
+                        'host=' + self.own['name'],
+                        'user=' + self.own['user'],
+                        'fp=' + self.own['fingerprint'],
+                    ]
+                    txt = dbus.Array([dbus.ByteArray(s.encode()) for s in txt], signature='ay')
+                    service_name = f"Glide {self.own['name']} {self.own['user']} {self.own['id'][:8]}"
+                    group.AddService(
+                        primary['index'], 0, dbus.UInt32(0), service_name, TYPE, '', '', dbus.UInt16(4242), txt
+                    )
+                    group.Commit()
+                    self.groups.append(group)
+                    group = None
+                    browser = dbus.Interface(
+                        self.bus.get_object(API, server.ServiceBrowserNew(primary['index'], 0, TYPE, '', dbus.UInt32(0))),
+                        API + '.ServiceBrowser',
+                    )
+                    browser.connect_to_signal('ItemNew', self.found)
+                    browser.connect_to_signal('ItemRemove', self.removed)
+                    self.browsers.append(browser)
+                    print('LAN discovery active on ' + primary['name'], flush=True)
+                else:
+                    print('LAN discovery withdrawn: no active unlocked desktop or physical LAN', flush=True)
+                self.signature = current
+            self.save()
+        except Exception as error:
+            if group is not None:
+                try:
+                    group.Free()
+                except dbus.DBusException:
+                    pass
+            self.server = None
+            self.signature = None
+            print('Discovery refresh: ' + str(error), flush=True)
+        return True
 
 
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
-    server = dbus.Interface(bus.get_object(API, PATH), API + '.Server')
-    groups, browsers, devices = [], [], {}
-    signature = None
-    own = None
-    links = []
+    daemon = DiscoveryDaemon(bus)
+    bus.add_signal_receiver(
+        daemon.on_name_owner_changed,
+        signal_name='NameOwnerChanged',
+        dbus_interface='org.freedesktop.DBus',
+        arg0=API,
+    )
+    loop = GLib.MainLoop()
 
-    def save():
-        unique = {}
-        for device in devices.values():
-            if own and device['id'] != own['id'] and on_lan(device['ip'], links):
-                unique[device['id']] = device
-        atomic(CONFIG/'discovery.json', json.dumps({'updated':time.time(),'devices':list(unique.values())}))
+    def stop(*_args):
+        daemon.clear_registrations()
+        daemon.save()
+        loop.quit()
 
-    def found(index, protocol, name, kind, domain, flags):
-        try:
-            resolved = server.ResolveService(index, protocol, name, kind, domain, 0, 0)
-            _, _, _, _, _, hostname, address_protocol, address, port, txt, _ = resolved
-            if int(address_protocol) != 0 or int(port) != 4242 or not on_lan(str(address), links): return
-            fields = {}
-            for item in txt:
-                value = bytes(item).decode('utf-8', errors='strict')
-                if '=' in value:
-                    key, value = value.split('=', 1); fields[key] = value
-            if fields.get('v') != '1' or fields.get('session') != 'active': return
-            fp = fields.get('fp','')
-            if not re.fullmatch(r'(?:[0-9a-f]{2}:){31}[0-9a-f]{2}', fp): return
-            if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}', fields.get('host','')): return
-            if not re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', fields.get('user','')): return
-            device = {'id':fp.replace(':','')[:32], 'name':fields['host'], 'user':fields['user'],
-                      'fingerprint':fp, 'ip':str(address), 'active':True, 'version':1}
-            devices[(int(index),str(name),str(domain))] = device
-            save()
-        except Exception as error:
-            print('Ignored discovery response: '+str(error), flush=True)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, stop)
 
-    def removed(index, protocol, name, kind, domain, flags):
-        devices.pop((int(index),str(name),str(domain)), None)
-        save()
+    daemon.refresh()
+    GLib.timeout_add_seconds(5, daemon.refresh)
+    loop.run()
 
-    def refresh():
-        nonlocal signature, own, links
-        try:
-            own = identity()
-            links = interfaces()
-            current = (own['active'], tuple((i['index'],i['ip']) for i in links), own['fingerprint'])
-            if current != signature:
-                for group in groups:
-                    try: group.Reset(); group.Free()
-                    except dbus.DBusException: pass
-                for browser in browsers:
-                    try: browser.Free()
-                    except dbus.DBusException: pass
-                groups.clear(); browsers.clear(); devices.clear()
-                signature = current
-                if own['active'] and links:
-                    # Advertise only the interface the sharing daemon binds to.
-                    primary = links[0]
-                    group = dbus.Interface(bus.get_object(API, server.EntryGroupNew()), API+'.EntryGroup')
-                    txt = ['v=1','session=active','host='+own['name'],'user='+own['user'],'fp='+own['fingerprint']]
-                    txt = dbus.Array([dbus.ByteArray(s.encode()) for s in txt], signature='ay')
-                    group.AddService(primary['index'], 0, dbus.UInt32(0), 'Glide '+own['name']+' '+own['user'], TYPE, '', '', dbus.UInt16(4242), txt)
-                    group.Commit(); groups.append(group)
-                    for link in links:
-                        browser = dbus.Interface(bus.get_object(API, server.ServiceBrowserNew(link['index'],0,TYPE,'',dbus.UInt32(0))), API+'.ServiceBrowser')
-                        browser.connect_to_signal('ItemNew', found)
-                        browser.connect_to_signal('ItemRemove', removed)
-                        browsers.append(browser)
-                    print('LAN discovery active on '+', '.join(i['name'] for i in links), flush=True)
-                else: print('LAN discovery withdrawn: no active unlocked desktop or physical LAN', flush=True)
-            save()
-        except Exception as error:
-            print('Discovery refresh: '+str(error), flush=True)
-        return True
 
-    refresh()
-    GLib.timeout_add_seconds(5, refresh)
-    GLib.MainLoop().run()
-
-if __name__ == '__main__': main()
+if __name__ == '__main__':
+    main()

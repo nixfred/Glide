@@ -47,8 +47,8 @@ An unrelated existing Lan Mouse configuration is not overwritten. Back it up and
 
 You install Glide once on the Omarchy desktop you are using. For each additional Omarchy desktop, Glide needs:
 
-- SSH server access on the LAN (`ssh user@machine` must work).
-- The remote host-key prompt accepted once, and a password or SSH key that can log in as that user.
+- SSH server access on the LAN (`ssh user@machine` must work). A fresh Omarchy install does not run `sshd` and its UFW blocks TCP 22 by default, so enable `openssh` (`pacman -S openssh`, `systemctl enable --now sshd`) and allow TCP 22 in UFW from your pairing machine first.
+- The remote host-key prompt accepted once, and an SSH key (`ssh-copy-id user@machine`) for non-interactive layout updates and synchronized pause/resume. Password login works for the initial interactive pairing session and reuses that SSH connection for up to 10 minutes, after which an SSH key is required for background updates.
 - An active Omarchy user session; it does not need to be the focused desktop while pairing.
 - Private-LAN IPv4 reachability: either directly attached, or a routed private subnet (such as another VLAN) added by address (see below). VPN, public-IP, and IPv6-only paths are not supported.
 
@@ -87,10 +87,10 @@ Your router must allow UDP 4242 and SSH (TCP 22) between the two VLANs. Glide ca
 
 Two more things to know:
 
-- **The other machine's firewall.** Omarchy's UFW denies incoming traffic by default, and the other machine's LAN rule covers only its own subnet, so **Add by address** also opens UDP 4242 there for this machine's address (only that rule; the remote install itself still leaves the firewall alone). If that step was skipped or the address changed, run this on that machine, with this machine's address: `python3 ~/.config/omarchy/plugins/nixfred.glide/scripts/firewall.py add-peer <this machine's address>`.
+- **The other machine's firewall.** Omarchy's UFW denies incoming traffic by default (and remote install does not open broad LAN rules there), so **Add by address** also opens UDP 4242 on the far machine for this machine's address only. If that step was skipped or the address changed, run this on that machine, with this machine's address: `python3 ~/.config/omarchy/plugins/nixfred.glide/scripts/firewall.py add-peer <this machine's address>`.
 - **Where you apply layouts.** The address is saved on the machine where you chose **Add by address**, and you apply layouts from there. To apply from the other machine too, add the first one by address on it as well. Each machine checks its own route to every peer, so both ends must reach each other through their own physical network card.
 
-**Status:** the route checks, the layout hand-off and the firewall rules are covered by unit tests, and the route logic was also run against the real kernel in routed network namespaces. The full flow (SSH host-key prompt, remote install, `ufw`) has not yet been run across two physical VLANs; reports from real setups are welcome.
+**Status:** verified end-to-end across two physical Omarchy machines on separate routed VLANs (interactive SSH host-key verification, remote install + sudo, both-sides UFW single-address rules, layout push, and live DTLS pointer/keyboard handoff), plus unit tests and routed network-namespace kernel checks. **Forget** and applying a layout from the far machine's side are covered by unit tests and not yet exercised on physical VLANs.
 
 ## Troubleshooting
 
@@ -105,9 +105,9 @@ Resume with `systemctl --user start omarchy-glide.service`. The bar action is th
 **Inspect the services:**
 
 ```bash
-systemctl --user status omarchy-glide omarchy-glide-discovery
+systemctl --user status omarchy-glide omarchy-glide-discovery omarchy-glide-idle
 journalctl --user -u omarchy-glide -n 80
-python3 scripts/glide-control.py status
+python3 ~/.config/omarchy/plugins/nixfred.glide/scripts/glide-control.py status
 ```
 
 **No nearby machines:** log into an unlocked Omarchy desktop and check Avahi plus LAN mDNS (UDP 5353). VPN, container, loopback, public-IP, and IPv6-only networks are not discovered.
@@ -122,7 +122,7 @@ python3 scripts/glide-control.py status
 ./uninstall.sh
 ```
 
-Uninstall disables the plugin and services and removes recorded Glide firewall rules. It retains pairing identities, source, device-access rules, and recovery files.
+Uninstall disables the plugin and services, closes cached Glide SSH control sockets, restores cleared screensaver hot-corner commands, removes retired evdev udev rules if present, and deletes recorded Glide firewall rules. It retains pairing identities, source, and recovery files.
 
 ## Credits and licensing
 

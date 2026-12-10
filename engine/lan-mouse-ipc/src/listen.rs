@@ -1,10 +1,13 @@
 use futures::{Stream, StreamExt, stream::SelectAll};
 #[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::{
     io::ErrorKind,
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
@@ -42,24 +45,14 @@ pub struct AsyncFrontendListener {
 impl AsyncFrontendListener {
     pub async fn new() -> Result<Self, IpcListenerCreationError> {
         #[cfg(unix)]
-        let (socket_path, listener) = {
+        {
             let socket_path = crate::default_socket_path()?;
+            Self::bind_path(socket_path).await
+        }
 
-            log::debug!("remove socket: {socket_path:?}");
-            if socket_path.exists() {
-                // try to connect to see if some other instance
-                // of lan-mouse is already running
-                match UnixStream::connect(&socket_path).await {
-                    // connected -> lan-mouse is already running
-                    Ok(_) => return Err(IpcListenerCreationError::AlreadyRunning),
-                    // lan-mouse is not running but a socket was left behind
-                    Err(e) => {
-                        log::debug!("{socket_path:?}: {e} - removing left behind socket");
-                        let _ = std::fs::remove_file(&socket_path);
-                    }
-                }
-            }
-            let listener = match UnixListener::bind(&socket_path) {
+        #[cfg(windows)]
+        {
+            let listener = match TcpListener::bind("127.0.0.1:5252").await {
                 Ok(ls) => ls,
                 // some other lan-mouse instance has bound the socket in the meantime
                 Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -67,11 +60,31 @@ impl AsyncFrontendListener {
                 }
                 Err(e) => return Err(IpcListenerCreationError::Bind(e)),
             };
-            (socket_path, listener)
-        };
+            Ok(Self {
+                listener,
+                line_streams: SelectAll::new(),
+                tx_streams: vec![],
+            })
+        }
+    }
 
-        #[cfg(windows)]
-        let listener = match TcpListener::bind("127.0.0.1:5252").await {
+    #[cfg(unix)]
+    pub async fn bind_path(socket_path: PathBuf) -> Result<Self, IpcListenerCreationError> {
+        log::debug!("remove socket: {socket_path:?}");
+        if socket_path.exists() {
+            // try to connect to see if some other instance
+            // of lan-mouse is already running
+            match UnixStream::connect(&socket_path).await {
+                // connected -> lan-mouse is already running
+                Ok(_) => return Err(IpcListenerCreationError::AlreadyRunning),
+                // lan-mouse is not running but a socket was left behind
+                Err(e) => {
+                    log::debug!("{socket_path:?}: {e} - removing left behind socket");
+                    let _ = std::fs::remove_file(&socket_path);
+                }
+            }
+        }
+        let listener = match UnixListener::bind(&socket_path) {
             Ok(ls) => ls,
             // some other lan-mouse instance has bound the socket in the meantime
             Err(e) if e.kind() == ErrorKind::AddrInUse => {
@@ -79,16 +92,13 @@ impl AsyncFrontendListener {
             }
             Err(e) => return Err(IpcListenerCreationError::Bind(e)),
         };
-
-        let adapter = Self {
+        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        Ok(Self {
             listener,
-            #[cfg(unix)]
             socket_path,
             line_streams: SelectAll::new(),
             tx_streams: vec![],
-        };
-
-        Ok(adapter)
+        })
     }
 
     pub async fn broadcast(&mut self, notify: FrontendEvent) {
@@ -97,14 +107,18 @@ impl AsyncFrontendListener {
         json.push('\n');
 
         let mut keep = vec![];
-        // TODO do simultaneously
         for tx in self.tx_streams.iter_mut() {
-            // write len + payload
-            if tx.write(json.as_bytes()).await.is_err() {
-                keep.push(false);
-                continue;
+            // Bound writes so one stalled IPC client cannot deadlock the daemon,
+            // and use write_all so partial writes never corrupt JSON framing.
+            match tokio::time::timeout(Duration::from_millis(50), tx.write_all(json.as_bytes()))
+                .await
+            {
+                Ok(Ok(())) => keep.push(true),
+                Ok(Err(_)) | Err(_) => {
+                    log::debug!("dropping unresponsive or disconnected IPC client");
+                    keep.push(false);
+                }
             }
-            keep.push(true);
         }
 
         // could not find a better solution because async
@@ -124,9 +138,18 @@ impl Drop for AsyncFrontendListener {
 impl Stream for AsyncFrontendListener {
     type Item = Result<FrontendRequest, IpcError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Poll::Ready(Some(Ok(l))) = self.line_streams.poll_next_unpin(cx) {
-            let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
-            return Poll::Ready(Some(request));
+        loop {
+            match self.line_streams.poll_next_unpin(cx) {
+                Poll::Ready(Some(Ok(l))) => {
+                    let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
+                    return Poll::Ready(Some(request));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    log::debug!("ignoring IPC client read error: {e}");
+                    continue;
+                }
+                Poll::Ready(None) | Poll::Pending => break,
+            }
         }
         let mut sync = false;
         while let Poll::Ready(Ok((stream, _))) = self.listener.poll_accept(cx) {

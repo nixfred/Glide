@@ -3,7 +3,7 @@ use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io,
     net::{IpAddr, SocketAddr},
@@ -85,7 +85,7 @@ async fn connect(
 #[derive(Clone)]
 struct ConnectionIdentity {
     cert: Certificate,
-    peers: Rc<HashMap<IpAddr, String>>,
+    peers: Rc<RefCell<HashMap<IpAddr, String>>>,
     bind_address: IpAddr,
 }
 
@@ -94,8 +94,9 @@ async fn connect_any(
     identity: ConnectionIdentity,
 ) -> Result<(Arc<dyn Conn + Send + Sync>, SocketAddr), LanMouseConnectionError> {
     let mut joinset = JoinSet::new();
+    let peers = identity.peers.borrow().clone();
     for &addr in addrs {
-        if let Some(expected) = identity.peers.get(&addr.ip()) {
+        if let Some(expected) = peers.get(&addr.ip()) {
             joinset.spawn_local(connect(
                 addr,
                 identity.cert.clone(),
@@ -124,9 +125,9 @@ pub(crate) struct LanMouseConnection {
     client_manager: ClientManager,
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
+    generations: Rc<RefCell<HashMap<ClientHandle, u64>>>,
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 }
 
 impl LanMouseConnection {
@@ -140,16 +141,37 @@ impl LanMouseConnection {
         Self {
             identity: ConnectionIdentity {
                 cert,
-                peers: Rc::new(peers),
+                peers: Rc::new(RefCell::new(peers)),
                 bind_address,
             },
             client_manager,
             conns: Default::default(),
             connecting: Default::default(),
+            generations: Default::default(),
             recv_rx,
             recv_tx,
-            ping_response: Default::default(),
         }
+    }
+
+    pub(crate) fn update_peer_fingerprints(&self, peers: HashMap<IpAddr, String>) {
+        self.identity.peers.borrow_mut().clone_from(&peers);
+    }
+
+    pub(crate) async fn disconnect_handle(&self, handle: ClientHandle) {
+        {
+            let mut gens = self.generations.borrow_mut();
+            let next = gens.get(&handle).copied().unwrap_or(0).wrapping_add(1);
+            gens.insert(handle, next);
+        }
+        self.connecting.lock().await.remove(&handle);
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            let conn = self.conns.lock().await.get(&addr).cloned();
+            if let Some(conn) = conn {
+                disconnect(&self.client_manager, handle, addr, &conn, &self.conns).await;
+            }
+        }
+        self.client_manager.set_active_addr(handle, None);
+        self.client_manager.set_alive(handle, false);
     }
 
     pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
@@ -173,14 +195,16 @@ impl LanMouseConnection {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
                 match conn.send(buf).await {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        log::trace!("{event} >->->->->- {addr}");
+                        return Ok(());
+                    }
                     Err(e) => {
                         log::warn!("client {handle} failed to send: {e}");
-                        disconnect(&self.client_manager, handle, addr, &self.conns).await;
+                        disconnect(&self.client_manager, handle, addr, &conn, &self.conns).await;
+                        return Err(e.into());
                     }
                 }
-                log::trace!("{event} >->->->->- {addr}");
-                return Ok(());
             }
         }
 
@@ -188,29 +212,33 @@ impl LanMouseConnection {
         let mut connecting = self.connecting.lock().await;
         if !connecting.contains(&handle) {
             connecting.insert(handle);
+            let gen = self.generations.borrow().get(&handle).copied().unwrap_or(0);
             // connect in the background
             spawn_local(connect_to_handle(
                 self.client_manager.clone(),
                 self.identity.clone(),
                 handle,
+                gen,
+                self.generations.clone(),
                 self.conns.clone(),
                 self.connecting.clone(),
                 self.recv_tx.clone(),
-                self.ping_response.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_to_handle(
     client_manager: ClientManager,
     identity: ConnectionIdentity,
     handle: ClientHandle,
+    gen: u64,
+    generations: Rc<RefCell<HashMap<ClientHandle, u64>>>,
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -229,23 +257,34 @@ async fn connect_to_handle(
                 return Err(e);
             }
         };
+        if generations.borrow().get(&handle).copied().unwrap_or(0) != gen {
+            let _ = conn.close().await;
+            connecting.lock().await.remove(&handle);
+            return Err(LanMouseConnectionError::NotConnected);
+        }
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
-        conns.lock().await.insert(addr, conn.clone());
+        let prev = conns.lock().await.insert(addr, conn.clone());
+        if let Some(old) = prev {
+            let _ = old.close().await;
+        }
         connecting.lock().await.remove(&handle);
 
+        let pong_seen = Rc::new(Cell::new(false));
         // poll connection for active
-        spawn_local(ping_pong(addr, conn.clone(), ping_response.clone()));
+        spawn_local(ping_pong(addr, conn.clone(), pong_seen.clone()));
 
         // receiver
         spawn_local(receive_loop(
             client_manager,
             handle,
+            gen,
+            generations,
             addr,
             conn,
             conns,
             tx,
-            ping_response.clone(),
+            pong_seen,
         ));
         return Ok(());
     }
@@ -253,11 +292,7 @@ async fn connect_to_handle(
     Err(LanMouseConnectionError::NotConnected)
 }
 
-async fn ping_pong(
-    addr: SocketAddr,
-    conn: Arc<dyn Conn + Send + Sync>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-) {
+async fn ping_pong(addr: SocketAddr, conn: Arc<dyn Conn + Send + Sync>, pong_seen: Rc<Cell<bool>>) {
     loop {
         let (buf, len) = ProtoEvent::Ping.into();
 
@@ -266,14 +301,14 @@ async fn ping_pong(
             if let Err(e) = conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 let _ = conn.close().await;
-                break;
+                return;
             }
             log::trace!("PING >->->->->- {addr}");
 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        if !ping_response.borrow_mut().remove(&addr) {
+        if !pong_seen.replace(false) {
             log::warn!("{addr} did not respond, closing connection");
             let _ = conn.close().await;
             return;
@@ -281,42 +316,72 @@ async fn ping_pong(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
+    gen: u64,
+    generations: Rc<RefCell<HashMap<ClientHandle, u64>>>,
     addr: SocketAddr,
     conn: Arc<dyn Conn + Send + Sync>,
     conns: Rc<Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    pong_seen: Rc<Cell<bool>>,
 ) {
     let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        if let Ok(event) = buf.try_into() {
+    while let Ok(n) = conn.recv(&mut buf).await {
+        if generations.borrow().get(&handle).copied().unwrap_or(0) != gen {
+            let _ = conn.close().await;
+            break;
+        }
+        if let Ok(event) = ProtoEvent::try_from(&buf[..n]) {
             log::trace!("{addr} <==<==<== {event}");
             match event {
                 ProtoEvent::Pong(b) => {
                     client_manager.set_active_addr(handle, Some(addr));
                     client_manager.set_alive(handle, b);
-                    ping_response.borrow_mut().insert(addr);
+                    pong_seen.set(true);
                 }
-                event => tx.send((handle, event)).expect("channel closed"),
+                event => {
+                    if tx.send((handle, event)).is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
     log::warn!("recv error");
-    disconnect(&client_manager, handle, addr, &conns).await;
+    if generations.borrow().get(&handle).copied().unwrap_or(0) == gen {
+        disconnect(&client_manager, handle, addr, &conn, &conns).await;
+    } else {
+        let _ = conn.close().await;
+    }
 }
 
 async fn disconnect(
     client_manager: &ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
+    conn: &Arc<dyn Conn + Send + Sync>,
     conns: &Mutex<HashMap<SocketAddr, Arc<dyn Conn + Send + Sync>>>,
 ) {
-    log::warn!("client ({handle}) @ {addr} connection closed");
-    conns.lock().await.remove(&addr);
-    client_manager.set_active_addr(handle, None);
-    let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
-    log::info!("active connections: {active:?}");
+    let _ = conn.close().await;
+    let removed = {
+        let mut map = conns.lock().await;
+        if map.get(&addr).is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            map.remove(&addr);
+            true
+        } else {
+            false
+        }
+    };
+    if removed {
+        log::warn!("client ({handle}) @ {addr} connection closed");
+        if client_manager.active_addr(handle) == Some(addr) {
+            client_manager.set_active_addr(handle, None);
+            client_manager.set_alive(handle, false);
+        }
+        let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
+        log::info!("active connections: {active:?}");
+    }
 }

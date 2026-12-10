@@ -37,6 +37,8 @@ use super::error::WaylandBindError;
 
 struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
+    keyboard: Option<WlKeyboard>,
+    has_keyboard_capability: bool,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
@@ -74,6 +76,8 @@ impl WlrootsEmulation {
             last_flush_failed: false,
             state: State {
                 keymap: None,
+                keyboard: None,
+                has_keyboard_capability: false,
                 input_for_client,
                 seat,
                 vpm,
@@ -82,13 +86,28 @@ impl WlrootsEmulation {
             },
             queue,
         };
-        while emulate.state.keymap.is_none() {
-            emulate.queue.blocking_dispatch(&mut emulate.state)?;
+        // Roundtrip to discover seat capabilities and initial keymap without
+        // blocking forever if no keyboard is attached at startup.
+        emulate.queue.roundtrip(&mut emulate.state)?;
+        if emulate.state.keymap.is_none() && emulate.state.has_keyboard_capability {
+            emulate.queue.roundtrip(&mut emulate.state)?;
         }
-        // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
-        // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
-        // log::debug!("{:?}", &mmap[..100]);
+        if emulate.state.keymap.is_none() {
+            return Err(WlrootsEmulationCreationError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "wl_seat did not advertise a keyboard keymap",
+            )));
+        }
         Ok(emulate)
+    }
+
+    fn drain_events(&mut self) {
+        let _ = self.queue.dispatch_pending(&mut self.state);
+        if let Some(guard) = self.queue.prepare_read() {
+            if guard.read().is_ok() {
+                let _ = self.queue.dispatch_pending(&mut self.state);
+            }
+        }
     }
 }
 
@@ -107,7 +126,7 @@ impl State {
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(XMods::empty())),
+            modifiers: Arc::new(Mutex::new((XMods::empty(), false))),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -128,6 +147,7 @@ impl Emulation for WlrootsEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
+        self.drain_events();
         if let Some(virtual_input) = self.state.input_for_client.get(&handle) {
             if self.last_flush_failed {
                 match self.queue.flush() {
@@ -143,15 +163,19 @@ impl Emulation for WlrootsEmulation {
                     _ => {}
                 }
             }
-            virtual_input
-                .consume_event(event)
-                .unwrap_or_else(|_| panic!("failed to convert event: {event:?}"));
+            if virtual_input.consume_event(event).is_err() {
+                log::warn!("ignoring invalid input event: ({handle}) - {event:?}");
+                return Ok(());
+            }
             match self.queue.flush() {
                 Err(WaylandError::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.last_flush_failed = true;
                     log::warn!("can't keep up, discarding event: ({handle}) - {event:?}");
                 }
-                Err(WaylandError::Protocol(e)) => panic!("wayland protocol violation: {e}"),
+                Err(WaylandError::Protocol(e)) => {
+                    log::error!("wayland protocol violation: {e}");
+                    return Err(WaylandError::Protocol(e).into());
+                }
                 Ok(()) => self.last_flush_failed = false,
                 Err(e) => Err(e)?,
             }
@@ -160,12 +184,14 @@ impl Emulation for WlrootsEmulation {
     }
 
     async fn create(&mut self, handle: EmulationHandle) {
+        self.drain_events();
         self.state.add_client(handle);
         if let Err(e) = self.queue.flush() {
             log::error!("{e}");
         }
     }
     async fn destroy(&mut self, handle: EmulationHandle) {
+        self.drain_events();
         self.state.destroy_client(handle);
         if let Err(e) = self.queue.flush() {
             log::error!("{e}");
@@ -179,7 +205,7 @@ impl Emulation for WlrootsEmulation {
 struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
-    modifiers: Arc<Mutex<XMods>>,
+    modifiers: Arc<Mutex<(XMods, bool)>>,
 }
 
 impl VirtualInput {
@@ -204,14 +230,12 @@ impl VirtualInput {
                     PointerEvent::Axis { time, axis, value } => {
                         let axis: Axis = (axis as u32).try_into()?;
                         self.pointer.axis(time, axis, value);
-                        self.pointer.frame();
                     }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         let axis: Axis = (axis as u32).try_into()?;
                         self.pointer
                             .axis_discrete(now, axis, value as f64 / 8., value / 120);
                         self.pointer.axis_source(AxisSource::Wheel);
-                        self.pointer.frame();
                     }
                 }
                 self.pointer.frame();
@@ -219,8 +243,9 @@ impl VirtualInput {
             Event::Keyboard(e) => match e {
                 KeyboardEvent::Key { time, key, state } => {
                     self.keyboard.key(time, key, state as u32);
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        if mods.update_by_key_event(key, state) {
+                    if let Ok(mut guard) = self.modifiers.lock() {
+                        let (mods, has_explicit_mods) = &mut *guard;
+                        if !*has_explicit_mods && mods.update_by_key_event(key, state) {
                             log::trace!("Key triggers modifier change: {mods:?}");
                             self.keyboard.modifiers(
                                 mods.mask_pressed().bits(),
@@ -237,9 +262,10 @@ impl VirtualInput {
                     locked: mods_locked,
                     group,
                 } => {
-                    // Synchronize internal modifier state, assuming server is authoritative
-                    if let Ok(mut mods) = self.modifiers.lock() {
-                        mods.update_by_mods_event(e);
+                    // Synchronize internal modifier state; sender is authoritative.
+                    if let Ok(mut guard) = self.modifiers.lock() {
+                        guard.0.update_by_mods_event(e);
+                        guard.1 = true;
                     }
                     self.keyboard
                         .modifiers(mods_depressed, mods_latched, mods_locked, group);
@@ -284,7 +310,7 @@ impl Dispatch<WlKeyboard, ()> for State {
 
 impl Dispatch<WlSeat, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         seat: &WlSeat,
         event: <WlSeat as wayland_client::Proxy>::Event,
         _: &(),
@@ -296,7 +322,16 @@ impl Dispatch<WlSeat, ()> for State {
         } = event
         {
             if capabilities.contains(wl_seat::Capability::Keyboard) {
-                seat.get_keyboard(qhandle, ());
+                state.has_keyboard_capability = true;
+                if let Some(old) = state.keyboard.take() {
+                    old.release();
+                }
+                state.keyboard = Some(seat.get_keyboard(qhandle, ()));
+            } else {
+                state.has_keyboard_capability = false;
+                if let Some(old) = state.keyboard.take() {
+                    old.release();
+                }
             }
         }
     }
@@ -352,10 +387,12 @@ impl XMods {
                 return false;
             }
             match state {
-                1 => self.insert(pressed_mask),
+                1 => {
+                    self.insert(pressed_mask);
+                    self.toggle(locked_mask);
+                }
                 _ => {
                     self.remove(pressed_mask);
-                    self.toggle(locked_mask);
                 }
             }
             true
@@ -370,5 +407,25 @@ impl XMods {
 
     fn mask_pressed(&self) -> XMods {
         *self & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capslock_toggles_on_press_not_release() {
+        let mut mods = XMods::empty();
+        assert!(mods.update_by_key_event(scancode::Linux::KeyCapsLock as u32, 1));
+        assert!(mods.mask_locks().contains(XMods::LockMask));
+        assert!(mods.update_by_key_event(scancode::Linux::KeyCapsLock as u32, 0));
+        assert!(mods.mask_locks().contains(XMods::LockMask));
+    }
+
+    #[test]
+    fn invalid_button_state_and_axis_fail_conversion_without_panic() {
+        assert!(ButtonState::try_from(2u32).is_err());
+        assert!(Axis::try_from(2u32).is_err());
     }
 }

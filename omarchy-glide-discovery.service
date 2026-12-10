@@ -8,6 +8,8 @@ Type=simple
 ExecStart=/usr/bin/python3 %h/.config/omarchy/plugins/nixfred.glide/scripts/discovery.py
 Restart=on-failure
 RestartSec=3
+RestartSteps=6
+RestartMaxDelaySec=60
 UMask=0077
 
 [Install]

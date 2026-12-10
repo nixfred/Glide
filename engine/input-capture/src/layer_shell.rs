@@ -183,6 +183,7 @@ impl Window {
             qh,
             (),
         );
+        pool.destroy();
         let surface = g.compositor.create_surface(qh, ());
 
         let layer_surface = g.layer_shell.get_layer_surface(
@@ -373,12 +374,16 @@ impl LayerShellInputCapture {
     fn delete_client(&mut self, pos: Position) {
         let inner = self.0.get_mut();
         inner.state.active_positions.remove(&pos);
-        // remove all windows corresponding to this client
-        while let Some(i) = inner.state.active_windows.iter().position(|w| w.pos == pos) {
-            inner.state.active_windows.remove(i);
-            inner.state.focused = None;
+        if inner.state.focused.as_ref().is_some_and(|w| w.pos == pos) {
+            inner.state.ungrab();
         }
+        // remove all windows corresponding to this client
+        inner.state.active_windows.retain(|w| w.pos != pos);
     }
+}
+
+fn valid_output_size(size: (i32, i32)) -> bool {
+    size.0 > 0 && size.1 > 0
 }
 
 impl State {
@@ -388,7 +393,7 @@ impl State {
             log::debug!("ignoring info update for removed output {name}");
             return;
         };
-        if output.has_xdg_info {
+        if output.has_xdg_info && valid_output_size(output.pending_info.size) {
             output.info.replace(output.pending_info.clone());
             self.update_windows();
         }
@@ -419,6 +424,7 @@ impl State {
     }
 
     fn deregister_global(&mut self, name: u32) {
+        let before = self.outputs.len();
         self.outputs.retain(|o| {
             if o.global.name == name {
                 log::debug!("{o} (global {:?}) removed", o.global);
@@ -429,6 +435,9 @@ impl State {
                 true
             }
         });
+        if self.outputs.len() != before {
+            self.update_windows();
+        }
     }
 
     fn grab(
@@ -484,42 +493,33 @@ impl State {
     }
 
     fn ungrab(&mut self) {
-        if self.pointer_lock.is_none()
-            && self.rel_pointer.is_none()
-            && self.shortcut_inhibitor.is_none()
-        {
+        let focused = self.focused.take();
+        let had_grab = self.pointer_lock.is_some()
+            || self.rel_pointer.is_some()
+            || self.shortcut_inhibitor.is_some();
+        if !had_grab && focused.is_none() {
             return;
         }
-        self.last_ungrab = Some(Instant::now());
-        self.pending_events.clear();
-        // get focused client
-        let window = match self.focused.as_ref() {
-            Some(focused) => focused,
-            None => return,
-        };
+        if had_grab {
+            self.last_ungrab = Some(Instant::now());
+            self.pending_events.clear();
+        }
+        if let Some(window) = focused {
+            window
+                .layer_surface
+                .set_keyboard_interactivity(KeyboardInteractivity::None);
+            window.surface.commit();
+        }
 
-        // ungrab surface
-        window
-            .layer_surface
-            .set_keyboard_interactivity(KeyboardInteractivity::None);
-        window.surface.commit();
-
-        // destroy pointer lock
-        if let Some(pointer_lock) = &self.pointer_lock {
+        // Always destroy grab objects even if focused was already cleared.
+        if let Some(pointer_lock) = self.pointer_lock.take() {
             pointer_lock.destroy();
-            self.pointer_lock = None;
         }
-
-        // destroy relative input
-        if let Some(rel_pointer) = &self.rel_pointer {
+        if let Some(rel_pointer) = self.rel_pointer.take() {
             rel_pointer.destroy();
-            self.rel_pointer = None;
         }
-
-        // destroy shortcut inhibitor
-        if let Some(shortcut_inhibitor) = &self.shortcut_inhibitor {
+        if let Some(shortcut_inhibitor) = self.shortcut_inhibitor.take() {
             shortcut_inhibitor.destroy();
-            self.shortcut_inhibitor = None;
         }
     }
 
@@ -553,6 +553,7 @@ impl State {
             log::info!(" * {output}");
         }
 
+        self.ungrab();
         self.active_windows.clear();
 
         let active_positions = self.active_positions.iter().cloned().collect::<Vec<_>>();
@@ -563,16 +564,23 @@ impl State {
 }
 
 impl Inner {
-    fn read(&mut self) -> bool {
-        match self.state.read_guard.take().unwrap().read() {
-            Ok(_) => true,
-            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => false,
+    fn read(&mut self) -> io::Result<bool> {
+        let Some(guard) = self.state.read_guard.take() else {
+            return Ok(false);
+        };
+        match guard.read() {
+            Ok(_) => Ok(true),
+            Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => Ok(false),
             Err(WaylandError::Io(e)) => {
                 log::error!("error reading from wayland socket: {e}");
-                false
+                Err(e)
             }
             Err(WaylandError::Protocol(e)) => {
-                panic!("wayland protocol violation: {e}")
+                log::error!("wayland protocol violation: {e}");
+                Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("wayland protocol violation: {e}"),
+                ))
             }
         }
     }
@@ -670,10 +678,15 @@ impl Stream for LayerShellInputCapture {
                 let inner = guard.get_inner_mut();
 
                 // read events
-                while inner.read() {
-                    // prepare next read
-                    match inner.prepare_read() {
-                        Ok(_) => {}
+                loop {
+                    match inner.read() {
+                        Ok(true) => {
+                            // prepare next read
+                            if let Err(e) = inner.prepare_read() {
+                                return Poll::Ready(Some(Err(e.into())));
+                            }
+                        }
+                        Ok(false) => break,
                         Err(e) => return Poll::Ready(Some(Err(e.into()))),
                     }
                 }
@@ -726,12 +739,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                     p.release();
                 }
                 state.pointer.replace(seat.get_pointer(qh, ()));
+            } else if let Some(p) = state.pointer.take() {
+                p.release();
             }
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 if let Some(k) = state.keyboard.take() {
                     k.release();
                 }
-                seat.get_keyboard(qh, ());
+                state.keyboard.replace(seat.get_keyboard(qh, ()));
+            } else if let Some(k) = state.keyboard.take() {
+                k.release();
             }
         }
     }
@@ -759,21 +776,16 @@ impl Dispatch<WlPointer, ()> for State {
                 if !edge_rearmed(app.last_ungrab, Instant::now()) {
                     return;
                 }
-                // get client corresponding to the focused surface
+                let pos = if let Some(window) =
+                    app.active_windows.iter().find(|w| w.surface == surface).cloned()
                 {
-                    if let Some(window) = app.active_windows.iter().find(|w| w.surface == surface) {
-                        app.focused = Some(window.clone());
-                        app.grab(&surface, pointer, serial, qh);
-                    } else {
-                        return;
-                    }
-                }
-                let pos = app
-                    .active_windows
-                    .iter()
-                    .find(|w| w.surface == surface)
-                    .map(|w| w.pos)
-                    .unwrap();
+                    let pos = window.pos;
+                    app.focused = Some(window);
+                    app.grab(&surface, pointer, serial, qh);
+                    pos
+                } else {
+                    return;
+                };
                 app.pending_events.push_back((pos, CaptureEvent::Begin));
             }
             wl_pointer::Event::Leave { .. } => {
@@ -784,10 +796,17 @@ impl Dispatch<WlPointer, ()> for State {
                  * it is impossible to grab it again (since the pointer
                  * lock, relative pointer,... objects are still in place)
                  */
-                if app.pointer_lock.is_some() {
+                let was_grabbed = app.pointer_lock.is_some();
+                let pos = app.focused.as_ref().map(|w| w.pos);
+                if was_grabbed {
                     log::warn!("compositor released mouse");
                 }
                 app.ungrab();
+                if was_grabbed {
+                    if let Some(pos) = pos {
+                        app.pending_events.push_back((pos, CaptureEvent::Released));
+                    }
+                }
             }
             wl_pointer::Event::Button {
                 serial: _,
@@ -795,7 +814,12 @@ impl Dispatch<WlPointer, ()> for State {
                 button,
                 state,
             } => {
-                let window = app.focused.as_ref().unwrap();
+                if app.pointer_lock.is_none() {
+                    return;
+                }
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 app.pending_events.push_back((
                     window.pos,
                     CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
@@ -806,7 +830,12 @@ impl Dispatch<WlPointer, ()> for State {
                 ));
             }
             wl_pointer::Event::Axis { time, axis, value } => {
-                let window = app.focused.as_ref().unwrap();
+                if app.pointer_lock.is_none() {
+                    return;
+                }
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 if app.scroll_discrete_pending {
                     // each axisvalue120 event is coupled with
                     // a corresponding axis event, which needs to
@@ -824,7 +853,12 @@ impl Dispatch<WlPointer, ()> for State {
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => {
-                let window = app.focused.as_ref().unwrap();
+                if app.pointer_lock.is_none() {
+                    return;
+                }
+                let Some(window) = app.focused.as_ref() else {
+                    return;
+                };
                 app.scroll_discrete_pending = true;
                 app.pending_events.push_back((
                     window.pos,
@@ -859,6 +893,14 @@ mod glide_tests {
         assert!(!edge_rearmed(Some(now), now));
         assert!(!edge_rearmed(Some(now), now + Duration::from_millis(249)));
         assert!(edge_rearmed(Some(now), now + Duration::from_millis(250)));
+    }
+
+    #[test]
+    fn zero_or_negative_output_sizes_are_rejected() {
+        assert!(!valid_output_size((0, 0)));
+        assert!(!valid_output_size((0, 1080)));
+        assert!(!valid_output_size((-1, 1080)));
+        assert!(valid_output_size((1920, 1080)));
     }
 }
 
@@ -951,19 +993,33 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwlr_layer_surface_v1::Event::Configure { serial, .. } = event {
-            if let Some(window) = app
-                .active_windows
-                .iter()
-                .find(|w| &w.layer_surface == layer_surface)
-            {
-                // client corresponding to the layer_surface
-                let surface = &window.surface;
-                let buffer = &window.buffer;
-                surface.attach(Some(buffer), 0, 0);
-                layer_surface.ack_configure(serial);
-                surface.commit();
+        match event {
+            zwlr_layer_surface_v1::Event::Configure { serial, .. } => {
+                if let Some(window) = app
+                    .active_windows
+                    .iter()
+                    .find(|w| &w.layer_surface == layer_surface)
+                {
+                    // client corresponding to the layer_surface
+                    let surface = &window.surface;
+                    let buffer = &window.buffer;
+                    surface.attach(Some(buffer), 0, 0);
+                    layer_surface.ack_configure(serial);
+                    surface.commit();
+                }
             }
+            zwlr_layer_surface_v1::Event::Closed => {
+                if app
+                    .focused
+                    .as_ref()
+                    .is_some_and(|w| &w.layer_surface == layer_surface)
+                {
+                    app.ungrab();
+                }
+                app.active_windows
+                    .retain(|w| &w.layer_surface != layer_surface);
+            }
+            _ => {}
         }
     }
 }
@@ -1035,7 +1091,7 @@ impl Dispatch<ZxdgOutputV1, u32> for State {
                 output.pending_info.description = description;
                 output.has_xdg_info = true;
             }
-            _ => todo!(),
+            _ => {}
         }
     }
 }

@@ -39,6 +39,8 @@ pub type CaptureHandle = u64;
 pub enum CaptureEvent {
     /// capture on this capture handle is now active
     Begin,
+    /// compositor released an active capture externally
+    Released,
     /// input event coming from capture handle
     Input(Event),
 }
@@ -47,6 +49,7 @@ impl Display for CaptureEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
+            CaptureEvent::Released => write!(f, "release capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
         }
     }
@@ -147,20 +150,23 @@ impl InputCapture {
 
     /// destroy the client with the given id, if it exists
     pub async fn destroy(&mut self, id: CaptureHandle) -> Result<(), CaptureError> {
-        let pos = self
-            .id_map
-            .remove(&id)
-            .expect("no position for this handle");
+        // Purge any queued fan-out events for this handle so callers never
+        // observe a destroyed CaptureHandle after destroy() returns.
+        self.pending.retain(|(h, _)| *h != id);
+        let Some(pos) = self.id_map.remove(&id) else {
+            return Ok(());
+        };
 
         log::debug!("destroying capture {id} @ {pos}");
-        let remaining = self.position_map.get_mut(&pos).expect("id vector");
-        remaining.retain(|&i| i != id);
+        if let Some(remaining) = self.position_map.get_mut(&pos) {
+            remaining.retain(|&i| i != id);
 
-        log::debug!("remaining ids @ {pos}: {remaining:?}");
-        if remaining.is_empty() {
-            log::debug!("destroying capture @ {pos} - no remaining ids");
-            self.position_map.remove(&pos);
-            self.capture.destroy(pos).await?;
+            log::debug!("remaining ids @ {pos}: {remaining:?}");
+            if remaining.is_empty() {
+                log::debug!("destroying capture @ {pos} - no remaining ids");
+                self.position_map.remove(&pos);
+                self.capture.destroy(pos).await?;
+            }
         }
         Ok(())
     }
@@ -168,6 +174,7 @@ impl InputCapture {
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
+        self.pending.clear();
         self.capture.release().await
     }
 
@@ -203,7 +210,7 @@ impl InputCapture {
 
     /// check whether the given keys are pressed
     pub fn keys_pressed(&self, keys: &[scancode::Linux]) -> bool {
-        keys.iter().all(|k| self.pressed_keys.contains(k))
+        !keys.is_empty() && keys.iter().all(|k| self.pressed_keys.contains(k))
     }
 
     fn update_pressed_keys(&mut self, key: u32, state: u8) {
@@ -348,4 +355,73 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockCapture {
+        events: VecDeque<Result<(Position, CaptureEvent), CaptureError>>,
+    }
+
+    #[async_trait]
+    impl Capture for MockCapture {
+        async fn create(&mut self, _pos: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _pos: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    impl Stream for MockCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.events.pop_front())
+        }
+    }
+
+    fn with_mock(events: Vec<(Position, CaptureEvent)>) -> InputCapture {
+        InputCapture {
+            capture: Box::new(MockCapture {
+                events: events.into_iter().map(Ok).collect(),
+            }),
+            id_map: Default::default(),
+            pending: Default::default(),
+            position_map: Default::default(),
+            pressed_keys: HashSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn destroy_purges_pending_events_for_removed_handle() {
+        let mut cap = with_mock(vec![(Position::Left, CaptureEvent::Begin)]);
+        cap.create(0, Position::Left).await.unwrap();
+        cap.create(1, Position::Left).await.unwrap();
+        let first = cap.next().await.unwrap().unwrap();
+        assert_eq!(first, (0, CaptureEvent::Begin));
+        cap.destroy(1).await.unwrap();
+        assert!(cap.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn release_clears_pending_events_and_empty_release_bind_is_false() {
+        let mut cap = with_mock(vec![(Position::Left, CaptureEvent::Begin)]);
+        cap.create(0, Position::Left).await.unwrap();
+        cap.create(1, Position::Left).await.unwrap();
+        assert!(!cap.keys_pressed(&[]));
+        let _ = cap.next().await;
+        cap.release().await.unwrap();
+        assert!(cap.next().await.is_none());
+    }
 }

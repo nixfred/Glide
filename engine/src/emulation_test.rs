@@ -18,8 +18,13 @@ pub struct TestEmulationArgs {
     scroll: bool,
 }
 
-pub async fn run(config: Config, _args: TestEmulationArgs) -> Result<(), InputEmulationError> {
-    log::info!("running input emulation test");
+pub async fn run(config: Config, args: TestEmulationArgs) -> Result<(), InputEmulationError> {
+    log::info!(
+        "running input emulation test (mouse={}, keyboard={}, scroll={})",
+        args.mouse,
+        args.keyboard,
+        args.scroll
+    );
 
     let backend = config.emulation_backend().map(|b| b.into());
     let mut emulation = InputEmulation::new(backend).await?;
@@ -28,7 +33,13 @@ pub async fn run(config: Config, _args: TestEmulationArgs) -> Result<(), InputEm
     let start = Instant::now();
     let mut offset = (0, 0);
     loop {
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                emulation.terminate().await;
+                return Ok(());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+        }
         let elapsed = start.elapsed();
         let elapsed_sec_f64 = elapsed.as_secs_f64();
         let second_fraction = elapsed_sec_f64 - elapsed_sec_f64 as u64 as f64;

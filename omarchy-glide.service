@@ -3,11 +3,12 @@ Description=Omarchy Glide mouse and keyboard sharing
 Documentation=https://github.com/feschber/lan-mouse
 PartOf=graphical-session.target
 After=graphical-session.target
-Wants=omarchy-glide-idle.service
+Upholds=omarchy-glide-idle.service
 
 [Service]
 Type=simple
 ExecStart=/usr/bin/systemd-inhibit --what=idle:sleep --mode=block --who=Glide '--why=Remote mouse control' %h/.local/bin/omarchy-glide-engine daemon
+KillSignal=SIGINT
 Restart=on-failure
 RestartSec=3
 # Off the home LAN the bind address is missing and the engine exits at once

@@ -1,5 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
+    net::IpAddr,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -68,6 +70,10 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// update SSH-paired outgoing peer certificate fingerprints
+    UpdatePeerFingerprints(HashMap<IpAddr, String>),
+    /// disconnect and invalidate an outgoing client handle
+    DisconnectClient(CaptureHandle),
 }
 
 impl Capture {
@@ -150,6 +156,18 @@ impl Capture {
     pub(crate) fn set_release_bind(&mut self, bind: Vec<scancode::Linux>) {
         let _ = self.request_tx.send(CaptureRequest::SetReleaseBind(bind));
     }
+
+    pub(crate) fn update_peer_fingerprints(&self, peers: HashMap<IpAddr, String>) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::UpdatePeerFingerprints(peers));
+    }
+
+    pub(crate) fn disconnect_client(&self, handle: CaptureHandle) {
+        let _ = self
+            .request_tx
+            .send(CaptureRequest::DisconnectClient(handle));
+    }
 }
 
 /// debounce a statement `$st`, i.e. the statement is executed only if the
@@ -190,26 +208,24 @@ impl CaptureTask {
         self.captures.retain(|&(h, ..)| handle != h);
     }
 
-    fn is_default_capture_at(&self, pos: Position) -> bool {
+    fn is_enter_only_capture_at(&self, pos: Position) -> bool {
         self.captures
             .iter()
-            .any(|&(_, p, t)| p == pos && t == CaptureType::Default)
+            .any(|&(_, p, t)| p == pos && t == CaptureType::EnterOnly)
     }
 
-    fn get_pos(&self, handle: CaptureHandle) -> Position {
+    fn get_pos(&self, handle: CaptureHandle) -> Option<Position> {
         self.captures
             .iter()
             .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .1
+            .map(|&(_, p, _)| p)
     }
 
-    fn get_type(&self, handle: CaptureHandle) -> CaptureType {
+    fn get_type(&self, handle: CaptureHandle) -> Option<CaptureType> {
         self.captures
             .iter()
             .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .2
+            .map(|&(_, _, t)| t)
     }
 
     async fn run(mut self) {
@@ -217,6 +233,11 @@ impl CaptureTask {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
+            if self.cancellation_token.is_cancelled() {
+                return;
+            }
+            let retry = tokio::time::sleep(Duration::from_secs(2));
+            tokio::pin!(retry);
             loop {
                 tokio::select! {
                     r = self.request_rx.recv() => match r.expect("channel closed") {
@@ -227,7 +248,14 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::UpdatePeerFingerprints(peers) => {
+                            self.conn.update_peer_fingerprints(peers);
+                        }
+                        CaptureRequest::DisconnectClient(h) => {
+                            self.conn.disconnect_handle(h).await;
+                        }
                     },
+                    _ = &mut retry => break,
                     _ = self.cancellation_token.cancelled() => return,
                 }
             }
@@ -314,14 +342,29 @@ impl CaptureTask {
                         capture.create(h, p).await?;
                     }
                     CaptureRequest::Destroy(h) => {
+                        if self.active_client == Some(h) {
+                            self.release_capture(capture).await?;
+                        }
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::UpdatePeerFingerprints(peers) => {
+                        self.conn.update_peer_fingerprints(peers);
+                    }
+                    CaptureRequest::DisconnectClient(h) => {
+                        if self.active_client == Some(h) {
+                            self.release_capture(capture).await?;
+                        }
+                        self.conn.disconnect_handle(h).await;
+                    }
                 },
-                _ = self.cancellation_token.cancelled() => break,
+                _ = self.cancellation_token.cancelled() => {
+                    let _ = self.release_capture(capture).await;
+                    break;
+                }
             }
         }
         Ok(())
@@ -335,27 +378,52 @@ impl CaptureTask {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
 
+        if event == CaptureEvent::Released {
+            log::info!("releasing capture: compositor ungrabbed pointer");
+            return self.release_capture(capture).await;
+        }
+
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
             return self.release_capture(capture).await;
+        }
+
+        let Some(capture_type) = self.get_type(handle) else {
+            log::debug!("ignoring capture event for removed handle {handle}");
+            return Ok(());
+        };
+        let Some(pos) = self.get_pos(handle) else {
+            return Ok(());
+        };
+
+        // enter only capture (for incoming connections)
+        if capture_type == CaptureType::EnterOnly {
+            if event == CaptureEvent::Begin {
+                self.event_tx
+                    .send(ICaptureEvent::CaptureBegin(handle))
+                    .expect("channel closed");
+                log::info!("releasing capture: incoming peer returned to edge");
+                capture.release().await?;
+            }
+            // we dont care about events from incoming handles except for releasing the capture
+            return Ok(());
+        }
+
+        // Do not start an outgoing capture on an edge that currently has an
+        // incoming return barrier (EnterOnly); returning the sender's pointer
+        // across that edge must hand control back, not grab this machine.
+        if should_suppress_default_capture(
+            self.is_enter_only_capture_at(pos),
+            self.active_client,
+            handle,
+        ) {
+            return Ok(());
         }
 
         if event == CaptureEvent::Begin {
             self.event_tx
                 .send(ICaptureEvent::CaptureBegin(handle))
                 .expect("channel closed");
-        }
-
-        // enter only capture (for incoming connections)
-        if self.get_type(handle) == CaptureType::EnterOnly {
-            // if there is no active outgoing connection at the current capture,
-            // we release the capture
-            if !self.is_default_capture_at(self.get_pos(handle)) {
-                log::info!("releasing capture: no active client at this position");
-                capture.release().await?;
-            }
-            // we dont care about events from incoming handles except for releasing the capture
-            return Ok(());
         }
 
         // activated a new client
@@ -367,10 +435,11 @@ impl CaptureTask {
                 .expect("channel closed");
         }
 
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
+        let opposite_pos = to_proto_pos(pos.opposite());
 
         let event = match event {
             CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Released => return Ok(()),
             CaptureEvent::Input(e) => match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
@@ -381,12 +450,20 @@ impl CaptureTask {
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
+            let was_active = self.active_client.take().is_some();
+            self.state = State::WaitingForAck;
             capture.release().await?;
+            if was_active {
+                self.event_tx
+                    .send(ICaptureEvent::RemoteControlInactive)
+                    .expect("channel closed");
+            }
         }
         Ok(())
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.state = State::WaitingForAck;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Synthesize key-up events for every key still held in the
@@ -425,8 +502,13 @@ impl CaptureTask {
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
-                log::warn!("failed to send Leave to client {handle}: {e}");
+            // Send twice over unreliable UDP/DTLS so a single dropped datagram
+            // does not leave the receiver waiting forever while Pings keep it alive.
+            for _ in 0..2 {
+                if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+                    log::warn!("failed to send Leave to client {handle}: {e}");
+                    break;
+                }
             }
         }
         let result = capture.release().await;
@@ -457,15 +539,33 @@ fn reply_is_current(active: Option<CaptureHandle>, handle: CaptureHandle) -> boo
     active == Some(handle)
 }
 
+fn should_suppress_default_capture(
+    has_enter_only_at_edge: bool,
+    active_client: Option<CaptureHandle>,
+    handle: CaptureHandle,
+) -> bool {
+    has_enter_only_at_edge && active_client != Some(handle)
+}
+
 #[cfg(test)]
 mod handoff_tests {
-    use super::reply_is_current;
+    use super::{reply_is_current, should_suppress_default_capture};
 
     #[test]
     fn late_replies_cannot_release_idle_or_another_peer() {
         assert!(!reply_is_current(None, 0));
         assert!(!reply_is_current(Some(1), 0));
         assert!(reply_is_current(Some(0), 0));
+    }
+
+    #[test]
+    fn incoming_return_edge_suppresses_bidirectional_outgoing_grab() {
+        // Receiver has an incoming EnterOnly barrier on Left and a Default peer 0 on Left.
+        assert!(should_suppress_default_capture(true, None, 0));
+        // Once EnterOnly is removed, normal outgoing capture on peer 0 is allowed again.
+        assert!(!should_suppress_default_capture(false, None, 0));
+        // An already active outgoing handle on that edge is not suppressed.
+        assert!(!should_suppress_default_capture(true, Some(0), 0));
     }
 }
 

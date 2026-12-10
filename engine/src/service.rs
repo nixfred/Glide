@@ -51,6 +51,8 @@ pub struct Service {
     frontend_listener: AsyncFrontendListener,
     /// authorized public key sha256 fingerprints
     authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+    /// configured peer IP allowlist (hot-reloaded with config)
+    allowed_peer_ips: Arc<RwLock<Option<Vec<IpAddr>>>>,
     /// (outgoing) client information
     client_manager: ClientManager,
     /// current port
@@ -94,13 +96,14 @@ impl Service {
         let frontend_listener = AsyncFrontendListener::new().await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let allowed_peer_ips = Arc::new(RwLock::new(config.allowed_peer_ips()));
         // listener + connection
         let listener = LanMouseListener::new(
             config.port(),
             cert.clone(),
             authorized_keys.clone(),
             config.bind_address(),
-            config.allowed_peer_ips(),
+            allowed_peer_ips.clone(),
         )
         .await?;
         let conn = LanMouseConnection::new(
@@ -127,6 +130,7 @@ impl Service {
             frontend_listener,
             resolver,
             authorized_keys,
+            allowed_peer_ips,
             public_key_fingerprint,
             client_manager,
             frontend_event_pending: Default::default(),
@@ -154,14 +158,41 @@ impl Service {
             self.activate_client(handle);
         }
 
+        #[cfg(unix)]
+        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())?;
+
         loop {
+            #[cfg(unix)]
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
-                _ = self.config.changed() => self.handle_config_change(),
+                changed = self.config.changed() => {
+                    if let Err(e) = changed {
+                        log::warn!("config reload error: {e}");
+                    } else {
+                        self.handle_config_change();
+                    }
+                }
+                r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                _ = sigterm.recv() => break,
+            }
+            #[cfg(not(unix))]
+            tokio::select! {
+                request = self.frontend_listener.next() => self.handle_frontend_request(request),
+                _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
+                event = self.emulation.event() => self.handle_emulation_event(event),
+                event = self.capture.event() => self.handle_capture_event(event),
+                event = self.resolver.event() => self.handle_resolver_event(event),
+                changed = self.config.changed() => {
+                    if let Err(e) = changed {
+                        log::warn!("config reload error: {e}");
+                    } else {
+                        self.handle_config_change();
+                    }
+                }
                 r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
             }
         }
@@ -258,6 +289,20 @@ impl Service {
     }
 
     fn handle_config_change(&mut self) {
+        let allowed_peer_ips = self.config.allowed_peer_ips();
+        self.allowed_peer_ips
+            .write()
+            .expect("lock")
+            .clone_from(&allowed_peer_ips);
+        let authorized_keys = self.config.authorized_fingerprints();
+        self.authorized_keys
+            .write()
+            .expect("lock")
+            .clone_from(&authorized_keys);
+        self.capture
+            .update_peer_fingerprints(self.config.peer_fingerprints());
+        self.emulation.prune_unauthorized();
+
         for h in self.client_manager.registered_clients() {
             self.remove_client(h);
         }
@@ -273,11 +318,6 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
-        let authorized_keys = self.config.authorized_fingerprints();
-        self.authorized_keys
-            .write()
-            .unwrap()
-            .clone_from(&authorized_keys);
         self.sync_frontend();
     }
 
@@ -487,6 +527,7 @@ impl Service {
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
+        self.emulation.prune_unauthorized();
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
@@ -515,6 +556,7 @@ impl Service {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
             self.capture.destroy(handle);
+            self.capture.disconnect_client(handle);
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -563,6 +605,7 @@ impl Service {
         {
             self.capture.destroy(handle);
         }
+        self.capture.disconnect_client(handle);
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
 
@@ -631,5 +674,61 @@ impl Service {
                 Err(e) => log::warn!("{cmd}: {e}"),
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ipc_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::UnixStream;
+
+    #[tokio::test]
+    async fn stalled_ipc_client_does_not_deadlock_broadcast_and_socket_is_private() {
+        let dir = std::env::temp_dir().join(format!(
+            "glide-ipc-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("test.sock");
+        let mut listener = AsyncFrontendListener::bind_path(sock_path.clone())
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let _stalled = UnixStream::connect(&sock_path).await.unwrap();
+        let healthy = UnixStream::connect(&sock_path).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut healthy_lines = BufReader::new(healthy).lines();
+            while let Ok(Ok(Some(line))) =
+                tokio::time::timeout(Duration::from_secs(2), healthy_lines.next_line()).await
+            {
+                if line.contains("RemoteControlActive") {
+                    return true;
+                }
+            }
+            false
+        });
+
+        let req = listener.next().await.unwrap().unwrap();
+        assert!(matches!(req, FrontendRequest::Sync));
+
+        let big_event = FrontendEvent::PublicKeyFingerprint("a".repeat(4096));
+        for _ in 0..128 {
+            listener.broadcast(big_event.clone()).await;
+        }
+        listener.broadcast(FrontendEvent::RemoteControlActive).await;
+
+        let saw_active = reader.await.unwrap();
+        assert!(saw_active, "healthy client should still receive events");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

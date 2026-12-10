@@ -46,6 +46,9 @@ pub(crate) enum ListenEvent {
     Rejected {
         fingerprint: String,
     },
+    Disconnected {
+        addr: SocketAddr,
+    },
 }
 
 pub(crate) struct LanMouseListener {
@@ -53,8 +56,33 @@ pub(crate) struct LanMouseListener {
     listen_tx: Sender<ListenEvent>,
     listen_task: JoinHandle<()>,
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
+    authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+    allowed_peer_ips: Arc<RwLock<Option<Vec<IpAddr>>>>,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+}
+
+const MAX_CONNECTION_ATTEMPTS: usize = 64;
+
+fn verify_client_certificate(
+    certs: &[Vec<u8>],
+    authorized: &RwLock<HashMap<String, String>>,
+    connection_attempts: &Mutex<VecDeque<String>>,
+) -> Result<(), webrtc_dtls::Error> {
+    if certs.len() != 1 {
+        return Err(webrtc_dtls::Error::ErrVerifyDataMismatch);
+    }
+    let fingerprint = crypto::generate_fingerprint(&certs[0]);
+    if authorized.read().expect("lock").contains_key(&fingerprint) {
+        Ok(())
+    } else {
+        let mut attempts = connection_attempts.lock().expect("lock");
+        if attempts.len() >= MAX_CONNECTION_ATTEMPTS {
+            attempts.pop_front();
+        }
+        attempts.push_back(fingerprint);
+        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+    }
 }
 
 type VerifyPeerCertificateFn = Arc<
@@ -69,7 +97,7 @@ impl LanMouseListener {
         cert: Certificate,
         authorized_keys: Arc<RwLock<HashMap<String, String>>>,
         bind_address: IpAddr,
-        allowed_peer_ips: Option<Vec<IpAddr>>,
+        allowed_peer_ips: Arc<RwLock<Option<Vec<IpAddr>>>>,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -81,25 +109,7 @@ impl LanMouseListener {
             let connection_attempts = connection_attempts.clone();
             Some(Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
-                        Ok(())
-                    } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
-                        connection_attempts
-                            .lock()
-                            .expect("lock")
-                            .push_back(fingerprint);
-                        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
-                    }
+                    verify_client_certificate(certs, &authorized, &connection_attempts)
                 },
             ))
         };
@@ -118,6 +128,7 @@ impl LanMouseListener {
             Rc::new(AsyncMutex::new(Vec::new()));
 
         let conns_clone = conns.clone();
+        let allowed_ips_clone = allowed_peer_ips.clone();
         let listen_task: JoinHandle<()> = {
             let listen_tx = listen_tx.clone();
             let connection_attempts = connection_attempts.clone();
@@ -129,7 +140,12 @@ impl LanMouseListener {
                         _ = sleep => continue,
                         c = listener.accept() => match c {
                             Ok((conn, addr)) => {
-                                if allowed_peer_ips.as_ref().is_some_and(|ips| !ips.contains(&addr.ip())) {
+                                let rejected = allowed_ips_clone
+                                    .read()
+                                    .expect("lock")
+                                    .as_ref()
+                                    .is_some_and(|ips| !ips.contains(&addr.ip()));
+                                if rejected {
                                     log::warn!("Glide: rejected connection outside configured LAN peers: {addr}");
                                     let _ = conn.close().await;
                                     continue;
@@ -139,9 +155,14 @@ impl LanMouseListener {
                                 conns.push((addr, conn.clone()));
                                 let dtls_conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
-                                let cert = certs.first().expect("cert");
+                                let Some(cert) = certs.first() else {
+                                    let _ = conn.close().await;
+                                    continue;
+                                };
                                 let fingerprint = crypto::generate_fingerprint(cert);
-                                listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
+                                if listen_tx.send(ListenEvent::Accept { addr, fingerprint }).is_err() {
+                                    break;
+                                }
                                 spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
                             },
                             Err(e) => {
@@ -185,12 +206,39 @@ impl LanMouseListener {
 
         Ok(Self {
             conns,
+            authorized_keys,
+            allowed_peer_ips,
             listen_rx,
             listen_tx,
             listen_task,
             port_changed,
             request_port_change,
         })
+    }
+
+    pub(crate) async fn prune_unauthorized(&self) {
+        let current = self.conns.lock().await.clone();
+        for (addr, conn) in current {
+            let ip_allowed = self
+                .allowed_peer_ips
+                .read()
+                .expect("lock")
+                .as_ref()
+                .is_none_or(|ips| ips.contains(&addr.ip()));
+            let fp_allowed = if let Some(dtls_conn) = conn.as_any().downcast_ref::<DTLSConn>() {
+                let certs = dtls_conn.connection_state().await.peer_certificates;
+                certs.first().is_some_and(|c| {
+                    let fp = crypto::generate_fingerprint(c);
+                    self.authorized_keys.read().expect("lock").contains_key(&fp)
+                })
+            } else {
+                false
+            };
+            if !ip_allowed || !fp_allowed {
+                log::info!("Glide: closing newly deauthorized peer connection {addr}");
+                let _ = conn.close().await;
+            }
+        }
     }
 
     pub(crate) fn request_port_change(&mut self, port: u16) {
@@ -260,11 +308,13 @@ async fn read_loop(
 ) -> Result<(), Error> {
     let mut b = [0u8; MAX_EVENT_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
-                .expect("channel closed"),
+    while let Ok(n) = conn.recv(&mut b).await {
+        match ProtoEvent::try_from(&b[..n]) {
+            Ok(event) => {
+                if dtls_tx.send(ListenEvent::Msg { event, addr }).is_err() {
+                    break;
+                }
+            }
             Err(e) => {
                 log::warn!("error receiving event: {e}");
                 break;
@@ -273,10 +323,45 @@ async fn read_loop(
     }
     log::info!("dtls client disconnected {addr:?}");
     let mut conns = conns.lock().await;
-    let index = conns
-        .iter()
-        .position(|(a, _)| *a == addr)
-        .expect("connection not found");
-    conns.remove(index);
+    if let Some(index) = conns.iter().position(|(_, c)| Arc::ptr_eq(c, &conn)) {
+        conns.remove(index);
+    }
+    let _ = dtls_tx.send(ListenEvent::Disconnected { addr });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_client_certificate_rejects_empty_and_multi_cert_chains_without_panic() {
+        let authorized = RwLock::new(HashMap::new());
+        let attempts = Mutex::new(VecDeque::new());
+
+        assert!(verify_client_certificate(&[], &authorized, &attempts).is_err());
+        assert!(
+            verify_client_certificate(&[vec![1u8], vec![2u8]], &authorized, &attempts).is_err()
+        );
+        assert!(attempts.lock().unwrap().is_empty());
+
+        let cert = vec![42u8; 32];
+        let fp = crypto::generate_fingerprint(&cert);
+        assert!(verify_client_certificate(std::slice::from_ref(&cert), &authorized, &attempts).is_err());
+        assert_eq!(attempts.lock().unwrap().front().map(String::as_str), Some(fp.as_str()));
+
+        authorized.write().unwrap().insert(fp, "peer".into());
+        assert!(verify_client_certificate(std::slice::from_ref(&cert), &authorized, &attempts).is_ok());
+    }
+
+    #[test]
+    fn connection_attempts_queue_is_capped() {
+        let authorized = RwLock::new(HashMap::new());
+        let attempts = Mutex::new(VecDeque::new());
+        for i in 0..(MAX_CONNECTION_ATTEMPTS + 16) {
+            let cert = (i as u64).to_be_bytes().to_vec();
+            let _ = verify_client_certificate(&[cert], &authorized, &attempts);
+        }
+        assert_eq!(attempts.lock().unwrap().len(), MAX_CONNECTION_ATTEMPTS);
+    }
 }

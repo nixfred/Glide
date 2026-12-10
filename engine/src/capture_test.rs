@@ -19,10 +19,17 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
         input_capture.create(1, Position::Right).await?;
         input_capture.create(2, Position::Top).await?;
         input_capture.create(3, Position::Bottom).await?;
-        if let Err(e) = do_capture(&mut input_capture).await {
-            log::warn!("{e} - recreating capture");
-        }
+        let finished = match do_capture(&mut input_capture).await {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("{e} - recreating capture");
+                false
+            }
+        };
         let _ = input_capture.terminate().await;
+        if finished {
+            return Ok(());
+        }
     }
 }
 
