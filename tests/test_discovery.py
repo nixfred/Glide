@@ -192,6 +192,43 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(len(saved['devices']), 1)
         self.assertEqual(saved['devices'][0]['ip'], '10.0.0.11')
 
+    def test_service_name_stays_within_63_bytes_and_sanitizes_underscores(self):
+        long_name = 'fred_nix_' + ('x' * 70)
+        svc = self.d._service_name(long_name, 'very_long_username_here', 'a' * 32)
+        self.assertLessEqual(len(svc.encode('utf-8')), 63)
+        self.assertTrue(svc.startswith('Glide '))
+        self.assertTrue(svc.endswith(' ' + 'a' * 8))
+        self.assertRegex(self.d._sanitize_host('fred_nix'), r'^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$')
+
+    def test_flood_cap_blocks_before_resolve_service(self):
+        server = FakeServer([])
+        daemon = self.d.DiscoveryDaemon(FakeBus(server))
+        for i in range(self.d.MAX_DISCOVERED):
+            daemon.devices[(2, f'peer-{i}', 'local')] = {'id': f'{i:032x}', 'ip': '10.0.0.11'}
+        daemon.found(2, 0, 'flood-peer', self.d.TYPE, 'local', 0)
+        self.assertEqual(server.resolved_calls, 0)
+
+    def test_transient_probe_error_does_not_withdraw_active_registration(self):
+        g1 = FakeGroup()
+        server = FakeServer([g1])
+        daemon = self.d.DiscoveryDaemon(FakeBus(server))
+        with patch.object(self.d, 'interfaces', return_value=LINKS), \
+             patch.object(self.d, 'identity', return_value=OWN), \
+             patch('sys.stdout', new=io.StringIO()):
+            daemon.refresh()
+            self.assertTrue(g1.committed)
+            # A transient probe failure (None) or single False must not clear registrations.
+            with patch.object(self.d, 'identity', return_value=dict(OWN, active=None)):
+                daemon.refresh()
+            self.assertFalse(g1.freed)
+            with patch.object(self.d, 'identity', return_value=dict(OWN, active=False)):
+                daemon.refresh()
+            self.assertFalse(g1.freed)
+            # Second consecutive False genuinely withdraws.
+            with patch.object(self.d, 'identity', return_value=dict(OWN, active=False)):
+                daemon.refresh()
+            self.assertTrue(g1.freed)
+
 
 if __name__ == '__main__':
     unittest.main()

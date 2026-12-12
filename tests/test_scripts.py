@@ -122,10 +122,31 @@ class SetupAndAuthorizeTests(unittest.TestCase):
              patch.object(net, 'close_ssh_control', side_effect=closed.append), \
              patch.object(net, '_pause_terminal'), \
              patch('sys.stdout', new=io.StringIO()) as out:
-            net.main()
+            with self.assertRaises(SystemExit) as cm:
+                net.main()
+        self.assertEqual(cm.exception.code, 1)
         install_remote.assert_not_called()
         self.assertEqual(len(closed), 1)
         self.assertIn('Advertised certificate differs', out.getvalue())
+
+    def test_hotcorner_restore_keeps_record_when_indices_shifted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shell_cfg = root / 'shell.json'
+            record = root / 'cleared.json'
+            shell_cfg.write_text(json.dumps({
+                'plugins': [{'id': 'pi.hotcorners', 'bottomLeftCommand': 'omarchy launch screensaver force'}]
+            }))
+            with patch('sys.stdout', new=io.StringIO()):
+                self.assertEqual(hotcorner.clear_hotcorners(shell_cfg, record), 1)
+            # Simulate Omarchy moving the hotcorners entry to a different index.
+            shell_cfg.write_text(json.dumps({
+                'plugins': [{'id': 'other'}, {'id': 'pi.hotcorners', 'bottomLeftCommand': ''}]
+            }))
+            with patch('sys.stderr', new=io.StringIO()) as err:
+                self.assertEqual(hotcorner.restore_hotcorners(shell_cfg, record), 0)
+            self.assertTrue(record.exists())
+            self.assertIn('un-restored', err.getvalue())
 
 
 class PackagingAndHygieneTests(unittest.TestCase):
@@ -142,6 +163,7 @@ class PackagingAndHygieneTests(unittest.TestCase):
             self.assertNotIn('python-evdev', text)
             self.assertNotIn('ID_INPUT_KEYBOARD', text)
             self.assertIn('70-omarchy-glide-pointers.rules', text)
+            self.assertIn('firewall.py', text)
         self.assertIn('firewall.py" remove-all', (REPO / 'uninstall.sh').read_text())
 
     def test_systemd_units_hardening_and_lifecycle_directives(self):

@@ -9,6 +9,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import tomllib
 from glide_network import CONFIG, LAN_CONFIG, check_node, identity, peer_allowed, ssh_args
 
@@ -142,26 +143,33 @@ def status():
                     if 'Enumerate' in event and isinstance(event['Enumerate'], list):
                         entries = event['Enumerate']
                         result['clients'] = entries
-                        result['connected'] = any(
-                            isinstance(e, list) and len(e) >= 3 and isinstance(e[2], dict) and e[2].get('alive')
-                            for e in entries
-                        )
-                        any_active = any(
-                            isinstance(e, list) and len(e) >= 3 and isinstance(e[2], dict) and e[2].get('active')
-                            for e in entries
-                        )
-                        if entries and isinstance(entries[0], list) and len(entries[0]) >= 3:
-                            _, conf, state = entries[0][:3]
-                            if isinstance(conf, dict) and isinstance(state, dict):
+                        peers = []
+                        for e in entries:
+                            if isinstance(e, list) and len(e) >= 3 and isinstance(e[1], dict) and isinstance(e[2], dict):
+                                conf, state = e[1], e[2]
                                 # The IPC client config names its static addresses
                                 # fix_ips; only the runtime state calls them ips.
                                 addresses = (conf.get('fix_ips') or []) + (state.get('ips') or [])
                                 fallback = next((names[a] for a in addresses if a in names), '')
-                                result.update(
-                                    peer=conf.get('hostname') or fallback,
-                                    position=conf.get('pos', result['position']),
-                                    active=any_active,
-                                )
+                                peers.append({
+                                    'name': conf.get('hostname') or fallback,
+                                    'position': conf.get('pos', result['position']),
+                                    'alive': bool(state.get('alive')),
+                                    'active': bool(state.get('active')),
+                                })
+                        result['peers'] = peers
+                        alive_peers = [p for p in peers if p['alive']]
+                        active_peers = [p for p in peers if p['active']]
+                        result['connected'] = bool(alive_peers)
+                        any_active = bool(active_peers)
+                        if peers:
+                            chosen = alive_peers[0] if alive_peers else (active_peers[0] if active_peers else peers[0])
+                            label = f'{len(alive_peers)} connected' if len(alive_peers) > 1 else chosen['name']
+                            result.update(
+                                peer=label,
+                                position=chosen['position'],
+                                active=any_active,
+                            )
                     if 'CaptureStatus' in event:
                         capture = event['CaptureStatus'] == 'Enabled'
                     if 'EmulationStatus' in event:
@@ -214,7 +222,7 @@ def main():
     if not args.local_only:
         ok, error = remote_action(action)
         if not ok:
-            raise SystemExit(f'Local sharing changed, but paired machine could not be updated: {error}')
+            print(f'Local sharing changed, but some paired machines could not be reached: {error}', file=sys.stderr)
 
 
 if __name__ == '__main__':

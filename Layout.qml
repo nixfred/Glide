@@ -134,7 +134,7 @@ Panel {
         root.failed = true
       }
     } catch(e) {
-      root.message = "Layout update failed. The saved layout is unchanged."
+      root.message = "Layout update result could not be read. Scan again to check the current layout."
       root.failed = true
     }
     root.scan()
@@ -178,10 +178,13 @@ Panel {
     stderr: StdioCollector { id: controlErr }
     onExited: function(code) {
       root.refresh()
+      var err = controlErr.text.trim()
       if (code !== 0) {
-        var err = controlErr.text.trim()
         root.message = err ? err.split("\n").pop() : "Sharing action failed."
         root.failed = true
+      } else if (err) {
+        root.message = err.split("\n").pop()
+        root.failed = false
       } else {
         root.message = ""
         root.failed = false

@@ -45,6 +45,7 @@ cp "$base"/omarchy-glide*.service "$plugin_dir/"
 cp "$base"/omarchy-glide*.service "$HOME/.config/systemd/user/"
 python3 "$plugin_dir/scripts/setup.py"
 python3 "$plugin_dir/scripts/disable-screensaver-hotcorner.py"
+python3 "$plugin_dir/scripts/firewall.py"
 python3 - <<'PY'
 import json, os
 from pathlib import Path

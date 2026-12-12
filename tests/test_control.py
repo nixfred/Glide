@@ -130,6 +130,8 @@ class GlideControlTests(unittest.TestCase):
         self.assertTrue(st['running'])
         self.assertTrue(st['ready'])
         self.assertTrue(st['connected'])
+        self.assertEqual(st['position'], 'right')
+        self.assertEqual(len(st['peers']), 2)
         self.assertEqual(st['error'], '')
 
 

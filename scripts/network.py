@@ -21,6 +21,7 @@ def main():
     parser.add_argument('user', nargs='?')
     args = parser.parse_args()
     if args.action == 'authorize':
+        failed = False
         try:
             inv = inventory()
             found = next((d for d in inv['devices'] if d['id'] == args.device), None)
@@ -57,11 +58,15 @@ def main():
                 raise ValueError('Advertised certificate differs from the authenticated machine')
             print('Authorized. Return to Glide and add this machine.', flush=True)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
+            failed = True
             print('Not completed: ' + str(error), flush=True)
         _pause_terminal()
+        if failed:
+            sys.exit(1)
         return
     if args.action in ('add-peer', 'remove-peer'):
         # Interactive, in a terminal: SSH host-key and sudo prompts need one.
+        failed = False
         try:
             if args.action == 'add-peer':
                 print('Add a Glide machine on a routed private subnet (for example another VLAN).\n', flush=True)
@@ -73,8 +78,11 @@ def main():
                 gone = forget_manual_peer(args.device or input('Machine to forget (name, address or id): ').strip())
                 print(f"Forgot {gone['name']}.", flush=True)
         except (ValueError, OSError, subprocess.SubprocessError, EOFError) as error:
+            failed = True
             print('Not completed: ' + str(error), flush=True)
         _pause_terminal()
+        if failed:
+            sys.exit(1)
         return
     if args.action in ('inventory', 'identity'):
         result = {'inventory': inventory, 'identity': identity}[args.action]()

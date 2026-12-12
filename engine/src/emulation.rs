@@ -506,7 +506,7 @@ impl<T> Drop for DropGuard<T> {
 #[derive(Default)]
 struct PointerOwnership {
     incoming: HashSet<SocketAddr>,
-    revoked: HashMap<SocketAddr, Instant>,
+    revoked: HashMap<std::net::IpAddr, Instant>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -519,10 +519,11 @@ enum EnterDisposition {
 impl PointerOwnership {
     fn enter(&mut self, addr: SocketAddr) -> EnterDisposition {
         // Queued Enter retries must not undo a physical takeover. A short
-        // quiet period also covers a delayed retry arriving after Leave.
+        // quiet period also covers a delayed retry arriving after Leave,
+        // including reconnects from a new ephemeral UDP source port.
         self.revoked
             .retain(|_, when| when.elapsed() < Duration::from_millis(500));
-        if self.revoked.contains_key(&addr) {
+        if self.revoked.contains_key(&addr.ip()) {
             EnterDisposition::Revoked
         } else if self.incoming.insert(addr) {
             EnterDisposition::New
@@ -539,7 +540,7 @@ impl PointerOwnership {
     fn take_local(&mut self) -> Vec<SocketAddr> {
         let peers: Vec<_> = self.incoming.drain().collect();
         for &addr in &peers {
-            self.revoked.insert(addr, Instant::now());
+            self.revoked.insert(addr.ip(), Instant::now());
         }
         peers
     }
@@ -560,10 +561,12 @@ mod ownership_tests {
         assert!(!o.accepts(peer())); // also rejects queued key-downs after takeover
         assert!(o.take_local().is_empty()); // continued source motion is a no-op
         assert_eq!(o.enter(peer()), EnterDisposition::Revoked);
+        let reconnected: SocketAddr = "127.0.0.1:55555".parse().unwrap();
+        assert_eq!(o.enter(reconnected), EnterDisposition::Revoked);
         o.leave(peer());
         assert_eq!(o.enter(peer()), EnterDisposition::Revoked);
         o.revoked
-            .insert(peer(), Instant::now() - Duration::from_secs(1));
+            .insert(peer().ip(), Instant::now() - Duration::from_secs(1));
         assert_eq!(o.enter(peer()), EnterDisposition::New);
         assert!(o.accepts(peer())); // normal edge crossing still works
     }

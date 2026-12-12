@@ -553,7 +553,14 @@ impl State {
             log::info!(" * {output}");
         }
 
+        let was_grabbed = self.pointer_lock.is_some();
+        let pos = self.focused.as_ref().map(|w| w.pos);
         self.ungrab();
+        if was_grabbed {
+            if let Some(pos) = pos {
+                self.pending_events.push_back((pos, CaptureEvent::Released));
+            }
+        }
         self.active_windows.clear();
 
         let active_positions = self.active_positions.iter().cloned().collect::<Vec<_>>();
@@ -1014,7 +1021,14 @@ impl Dispatch<ZwlrLayerSurfaceV1, ()> for State {
                     .as_ref()
                     .is_some_and(|w| &w.layer_surface == layer_surface)
                 {
+                    let was_grabbed = app.pointer_lock.is_some();
+                    let pos = app.focused.as_ref().map(|w| w.pos);
                     app.ungrab();
+                    if was_grabbed {
+                        if let Some(pos) = pos {
+                            app.pending_events.push_back((pos, CaptureEvent::Released));
+                        }
+                    }
                 }
                 app.active_windows
                     .retain(|w| &w.layer_surface != layer_surface);

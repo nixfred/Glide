@@ -80,6 +80,7 @@ def restore_hotcorners(path=SHELL_CONFIG, record_file=RECORD_FILE):
         return 0
 
     restored = 0
+    remaining = []
     for item in saved:
         if not isinstance(item, dict):
             continue
@@ -93,15 +94,26 @@ def restore_hotcorners(path=SHELL_CONFIG, record_file=RECORD_FILE):
             for step in trail:
                 node = node[step]
         except (KeyError, IndexError, TypeError):
+            remaining.append(item)
             continue
         if isinstance(node, dict) and node.get('id') == 'pi.hotcorners' and node.get(key) == '':
             node[key] = command
             restored += 1
+        elif not (isinstance(node, dict) and node.get('id') == 'pi.hotcorners' and node.get(key) == command):
+            remaining.append(item)
 
     if restored:
         _atomic_preserve_mode(path, json.dumps(data, indent=2) + '\n')
         print(f'Glide restored {restored} screen-saver hot-corner command(s).')
-    record_file.unlink(missing_ok=True)
+    if remaining:
+        atomic(record_file, json.dumps(remaining, indent=2))
+        print(
+            f'Glide kept {len(remaining)} un-restored hot-corner entry(ies) in {record_file}; '
+            f'see {path.name}.bak-glide-hotcorner-* backups in {path.parent}.',
+            file=sys.stderr,
+        )
+    else:
+        record_file.unlink(missing_ok=True)
     return restored
 
 

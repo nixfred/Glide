@@ -234,7 +234,8 @@ def normalize_local_layout(layout, me, links):
     return dict(layout, machines=cleaned)
 
 
-def session_active():
+def session_active_probe():
+    """Return True if unlocked local desktop is active, False if locked/inactive, or None on probe error."""
     try:
         if run(['systemctl', '--user', 'is-active', '--quiet', 'graphical-session.target'], timeout=4).returncode:
             return False
@@ -256,8 +257,12 @@ def session_active():
             if values.get('Active') == 'yes' and values.get('Remote') == 'no' and values.get('LockedHint') == 'no':
                 return True
     except (ValueError, OSError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
-        return False
+        return None
     return False
+
+
+def session_active():
+    return bool(session_active_probe())
 
 
 _DIGEST_CACHE = {}
@@ -326,8 +331,38 @@ def model(me=None):
             refreshed.append(updated)
         else:
             refreshed.append(node)
-    if not found_self and len(refreshed) == 1:
-        refreshed = [dict(me, x=0, y=0)]
+    if not found_self:
+        if len(refreshed) == 1:
+            refreshed = [dict(me, x=0, y=0)]
+        else:
+            # Certificate regeneration changes id; recover the previous self slot if uniquely matched,
+            # otherwise place this machine in the first free grid cell so Apply is never stranded.
+            same_host = [
+                idx for idx, n in enumerate(refreshed)
+                if n.get('name') == me['name'] and n.get('user') == me['user']
+            ]
+            if len(same_host) == 1:
+                idx = same_host[0]
+                slot = refreshed[idx]
+                updated = dict(slot)
+                updated.update(
+                    id=me['id'],
+                    name=me['name'],
+                    user=me['user'],
+                    fingerprint=me['fingerprint'],
+                    active=me.get('active', True),
+                )
+                if me.get('ip'):
+                    updated['ip'] = me['ip']
+                updated.pop('manual', None)
+                refreshed[idx] = updated
+            else:
+                occupied = {(n.get('x'), n.get('y')) for n in refreshed}
+                free = next(
+                    ((x, y) for y in range(3) for x in range(5) if (x, y) not in occupied),
+                    (0, 0),
+                )
+                refreshed.insert(0, dict(me, x=free[0], y=free[1]))
     saved = dict(saved, machines=refreshed)
     return saved
 
@@ -1005,9 +1040,9 @@ def inventory():
         updated = dict(node)
         live = by_id.get(updated.get('id'))
         if live and updated.get('manual') is not True and live.get('fingerprint') == updated.get('fingerprint'):
+            # Refresh IP/name for DHCP, but never let unauthenticated mDNS swap the SSH user.
             updated['ip'] = live['ip']
             updated['name'] = live['name']
-            updated['user'] = live['user']
         updated_machines.append(updated)
     saved = dict(saved, machines=updated_machines)
     layout_stale = bool(raw_machines) and (
