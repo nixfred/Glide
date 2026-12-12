@@ -239,7 +239,11 @@ class NetworkTests(unittest.TestCase):
                 inv = g.inventory()
             self.assertTrue(inv['layout_stale'])
             self.assertEqual(inv['layout']['machines'][0]['ip'], '10.0.0.50')
-            self.assertEqual(inv['layout']['machines'][1]['ip'], '10.0.0.88')
+            # Unauthenticated mDNS must NOT silently overwrite peer IP; it flags ip_unverified for SSH confirmation.
+            self.assertEqual(inv['layout']['machines'][1]['ip'], BETA['ip'])
+            self.assertEqual(inv['layout']['machines'][1]['ip_unverified'], '10.0.0.88')
+            self.assertEqual(len(inv['unverified_changes']), 1)
+            self.assertEqual(inv['unverified_changes'][0]['new_ip'], '10.0.0.88')
             routed_entries = [d for d in inv['devices'] if d['id'] == ROUTED['id']]
             self.assertEqual(len(routed_entries), 1)
             self.assertEqual(routed_entries[0]['ip'], ROUTED['ip'])
@@ -825,6 +829,52 @@ class InstallRemoteTests(unittest.TestCase):
             self.assertNotIn('scripts/mouse-owner.py', names)
             self.assertFalse(any('__pycache__' in n for n in names))
             self.assertIn('scripts/glide_network.py', names)
+
+    def test_snapshots_confirm_addresses_and_exit_monitor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cfg = Path(directory) / 'cfg'
+            state = Path(directory) / 'state'
+            lan = Path(directory) / 'lan/config.toml'
+            cfg.mkdir(mode=0o700)
+            state.mkdir(mode=0o700)
+            lan.parent.mkdir(mode=0o700)
+            lan.write_text('# Managed by Omarchy Glide\nport = 4242\n')
+            snap_payload = {
+                'config': '# Managed by Omarchy Glide\nport = 4242\n',
+                'config_sha256': 'abc123def456',
+                'layout': {'version': 1, 'machines': [ALPHA]},
+                'active': False,
+            }
+            (state / 'before-layout-1700000000000000000.json').write_text(json.dumps(snap_payload))
+            (cfg / 'layout.json').write_text(json.dumps({'version': 1, 'machines': [ALPHA, BETA]}))
+            (cfg / 'discovery.json').write_text(json.dumps({
+                'updated': g.time.time(),
+                'devices': [dict(BETA, ip='10.0.0.88')],
+            }))
+            with patch.object(g, 'CONFIG', cfg), \
+                 patch.object(g, 'STATE', state), \
+                 patch.object(g, 'LAN_CONFIG', lan), \
+                 patch.object(g, 'interfaces', return_value=LINKS), \
+                 patch.object(g, 'identity', return_value=ALPHA), \
+                 patch.object(g, 'session_active', return_value=True), \
+                 patch.object(g, 'run', return_value=subprocess.CompletedProcess([], 0, '[]', '')), \
+                 patch.object(g, 'remote', return_value=dict(BETA, ip='10.0.0.88')):
+                snaps = g.list_snapshots()
+                self.assertEqual(len(snaps), 1)
+                self.assertEqual(snaps[0]['machines'], 1)
+                res = g.confirm_addresses()
+                self.assertEqual(len(res['confirmed']), 1)
+                self.assertEqual(res['failed'], [])
+                saved = json.loads((cfg / 'layout.json').read_text())
+                self.assertEqual(saved['machines'][1]['ip'], '10.0.0.88')
+                g.restore_snapshot('before-layout-1700000000000000000.json')
+                restored = json.loads((cfg / 'layout.json').read_text())
+                self.assertEqual(len(restored['machines']), 1)
+                cfg_with_mon = g.render_config(
+                    {'version': 1, 'machines': [dict(ALPHA, exit_monitor='DP-1'), dict(BETA, x=1)]},
+                    ALPHA,
+                )
+                self.assertIn('exit_monitor = "DP-1"', cfg_with_mon)
 
 
 if __name__ == '__main__':

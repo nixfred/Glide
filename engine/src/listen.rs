@@ -140,11 +140,15 @@ impl LanMouseListener {
                         _ = sleep => continue,
                         c = listener.accept() => match c {
                             Ok((conn, addr)) => {
-                                let rejected = allowed_ips_clone
-                                    .read()
-                                    .expect("lock")
-                                    .as_ref()
-                                    .is_some_and(|ips| !ips.contains(&addr.ip()));
+                                let strict = std::env::var("GLIDE_STRICT_BIND")
+                                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                                let rejected = {
+                                    let guard = allowed_ips_clone.read().expect("lock");
+                                    match guard.as_ref() {
+                                        Some(ips) => !ips.contains(&addr.ip()),
+                                        None => strict,
+                                    }
+                                };
                                 if rejected {
                                     log::warn!("Glide: rejected connection outside configured LAN peers: {addr}");
                                     let _ = conn.close().await;

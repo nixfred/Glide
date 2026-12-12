@@ -5,8 +5,8 @@ After=omarchy-glide.service graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lan-mouse-socket.sock"; while systemctl --user is-active --quiet omarchy-glide.service; do if [ -S "$sock" ]; then if omarchy-shell idle disable >/dev/null 2>&1; then : > "$flag"; fi; sleep 20; else sleep 2; fi; done'
-ExecStopPost=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; if [ -f "$flag" ]; then rm -f "$flag"; omarchy-shell idle enable >/dev/null 2>&1 || true; fi'
+ExecStart=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; sock="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/lan-mouse-socket.sock"; while systemctl --user is-active --quiet omarchy-glide.service; do if [ -S "$sock" ]; then if [ ! -f "$flag" ]; then status=$(omarchy-shell idle status 2>/dev/null || true); case "$status" in *"\"enabled\":true"*|*"\"enabled\": true"*) printf "restore\n" > "$flag" ;; *) printf "keep-off\n" > "$flag" ;; esac; fi; omarchy-shell idle disable >/dev/null 2>&1 || true; sleep 20; else sleep 2; fi; done'
+ExecStopPost=/bin/sh -c 'flag="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-glide-idle-active"; if [ -f "$flag" ]; then mode=$(cat "$flag" 2>/dev/null || true); rm -f "$flag"; if [ "$mode" = "restore" ]; then omarchy-shell idle enable >/dev/null 2>&1 || true; fi; fi'
 Restart=on-failure
 RestartSec=3
 UMask=0077

@@ -39,6 +39,9 @@ _USER_RE = re.compile(r'[a-z_][a-z0-9_-]{0,31}')
 _HOST_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}')
 _ID_RE = re.compile(r'[0-9a-f]{32}')
 _FP_RE = re.compile(r'(?:[0-9a-f]{2}:){31}[0-9a-f]{2}')
+_MONITOR_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,63}')
+_SNAP_RE = re.compile(r'before-layout-\d+\.json')
+MAX_SNAPSHOTS = 20
 
 
 def _runtime_env(base=None):
@@ -232,6 +235,23 @@ def normalize_local_layout(layout, me, links):
             copy.pop('manual', None)
         cleaned.append(copy)
     return dict(layout, machines=cleaned)
+
+
+def monitors():
+    """Return available Hyprland monitor names, or [] if unavailable."""
+    try:
+        res = run(['hyprctl', '-i', '0', '-j', 'monitors'], timeout=3)
+        if res.returncode:
+            return []
+        data = json.loads(res.stdout)
+        if not isinstance(data, list):
+            return []
+        return [
+            m['name'] for m in data
+            if isinstance(m, dict) and isinstance(m.get('name'), str) and _MONITOR_RE.fullmatch(m['name'])
+        ]
+    except (ValueError, OSError, TypeError, subprocess.SubprocessError):
+        return []
 
 
 def session_active_probe():
@@ -463,9 +483,16 @@ def render_config(layout, me):
         'release_bind = ["KeyLeftCtrl", "KeyLeftShift", "KeyEsc"]',
         'bind_address = ' + json.dumps(me['ip']),
         'allowed_peer_ips = ' + json.dumps([n['ip'] for n in peers.values()]),
+    ]
+    exit_monitor = local.get('exit_monitor')
+    if isinstance(exit_monitor, str) and exit_monitor.strip():
+        if not _MONITOR_RE.fullmatch(exit_monitor.strip()):
+            raise ValueError('Invalid exit monitor name')
+        lines.append('exit_monitor = ' + json.dumps(exit_monitor.strip()))
+    lines.extend([
         '',
         '[authorized_fingerprints]',
-    ]
+    ])
     for peer in peers.values():
         lines.append(json.dumps(peer['fingerprint']) + ' = ' + json.dumps(peer['name']))
     lines.extend(['', '[peer_fingerprints]'])
@@ -512,6 +539,7 @@ def apply_local(layout):
         raise ValueError('Another Glide layout change happened while applying; scan again')
     stored_layout = normalize_local_layout(layout, me, links)
     atomic(STATE / ('before-layout-' + str(time.time_ns()) + '.json'), json.dumps(old))
+    _prune_snapshots()
     atomic(LAN_CONFIG, content)
     atomic(CONFIG / 'layout.json', json.dumps(stored_layout, indent=2))
     # Preserve a user's paused state across a layout edit.
@@ -805,6 +833,7 @@ def deploy(layout):
     # Best-effort after local/active peers succeed so an offline or decommissioned
     # peer never blocks removing it and revoking its access locally.
     warnings = []
+    warnings.extend(reconcile_firewall_warnings(layout, me, interfaces()))
     for peer in removed:
         try:
             check_node(peer)
@@ -824,6 +853,129 @@ def deploy(layout):
     if warnings:
         return dict(layout, warnings=warnings)
     return layout
+
+
+def _prune_snapshots():
+    try:
+        files = sorted(
+            (p for p in STATE.glob('before-layout-*.json') if _SNAP_RE.fullmatch(p.name)),
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for stale in files[MAX_SNAPSHOTS:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def list_snapshots():
+    """Return up to MAX_SNAPSHOTS saved pre-apply layout snapshots, newest first."""
+    if not STATE.exists():
+        return []
+    out = []
+    files = sorted(
+        (p for p in STATE.glob('before-layout-*.json') if _SNAP_RE.fullmatch(p.name)),
+        key=lambda p: p.name,
+        reverse=True,
+    )
+    for path in files[:MAX_SNAPSHOTS]:
+        try:
+            snap = json.loads(path.read_text())
+            if not isinstance(snap, dict):
+                continue
+            lay = snap.get('layout')
+            machines = lay.get('machines', []) if isinstance(lay, dict) and isinstance(lay.get('machines'), list) else []
+            ns_part = path.name.removeprefix('before-layout-').removesuffix('.json')
+            ts = int(ns_part) // 1_000_000_000 if ns_part.isdigit() else int(path.stat().st_mtime)
+            out.append({
+                'name': path.name,
+                'ts': ts,
+                'machines': len(machines),
+                'sha256': str(snap.get('config_sha256', ''))[:12],
+            })
+        except (OSError, ValueError, TypeError):
+            continue
+    return out
+
+
+def restore_snapshot(name):
+    """Restore a named snapshot from STATE into local config and layout."""
+    if not isinstance(name, str) or not _SNAP_RE.fullmatch(name):
+        raise ValueError('Invalid snapshot name')
+    path = STATE / name
+    if not path.is_file():
+        raise ValueError('Snapshot not found')
+    snap = json.loads(path.read_text())
+    restore_local(snap)
+    return {'restored': name}
+
+
+def reconcile_firewall_warnings(layout, me, links):
+    """Check whether routed peers in the layout have local UFW rules recorded; reconcile if sudo cached, else warn."""
+    warnings = []
+    owned = read_json(STATE / 'firewall-rules.json', [])
+    if not isinstance(owned, list):
+        owned = []
+    recorded_ips = {
+        r[5] for r in owned
+        if isinstance(r, list) and len(r) == 14 and r[13] == 'Omarchy Glide peer'
+    }
+    needed_ips = {
+        n['ip'] for n in layout.get('machines', [])
+        if isinstance(n, dict) and n.get('id') != me['id'] and n.get('ip') and not on_lan(n['ip'], links)
+    }
+    missing = sorted(needed_ips - recorded_ips)
+    if missing:
+        sudo_ok = run(['sudo', '-n', 'true'], timeout=2).returncode == 0
+        still_missing = []
+        for ip in missing:
+            if sudo_ok:
+                try:
+                    firewall('add-peer', ip)
+                    continue
+                except (ValueError, OSError):
+                    pass
+            still_missing.append(ip)
+        if still_missing:
+            warnings.append('Firewall rules missing for routed peer(s): ' + ', '.join(still_missing) + ' (run firewall.py)')
+    return warnings
+
+
+def confirm_addresses():
+    """Verify unverified mDNS IP changes over SSH before writing them to layout.json."""
+    inv = inventory()
+    changes = inv.get('unverified_changes') or []
+    if not changes:
+        return {'confirmed': [], 'failed': []}
+    saved = read_json(CONFIG / 'layout.json', None)
+    if not isinstance(saved, dict) or not isinstance(saved.get('machines'), list):
+        return {'confirmed': [], 'failed': []}
+    machines = [dict(m) for m in saved['machines'] if isinstance(m, dict)]
+    confirmed = []
+    failed = []
+    for ch in changes:
+        node = next((m for m in machines if m.get('id') == ch['id']), None)
+        if not node:
+            continue
+        candidate = dict(node, ip=ch['new_ip'])
+        try:
+            check_node(candidate)
+            actual = remote(candidate, 'identity')
+            if (
+                actual.get('id') != node['id']
+                or actual.get('fingerprint') != node['fingerprint']
+                or actual.get('ip') != ch['new_ip']
+            ):
+                raise ValueError('SSH identity did not match advertised address')
+            node['ip'] = ch['new_ip']
+            if actual.get('name') and _HOST_RE.fullmatch(actual['name']):
+                node['name'] = actual['name']
+            confirmed.append(ch)
+        except Exception as exc:
+            failed.append({'name': ch['name'], 'new_ip': ch['new_ip'], 'error': str(exc)})
+    if confirmed:
+        atomic(CONFIG / 'layout.json', json.dumps(dict(saved, machines=machines), indent=2))
+    return {'confirmed': confirmed, 'failed': failed}
 
 
 def manual_peers():
@@ -1036,12 +1188,21 @@ def inventory():
     saved = model(me)
     by_id = {d['id']: d for d in discovered}
     updated_machines = []
+    unverified_changes = []
     for node in saved['machines']:
         updated = dict(node)
+        updated.pop('ip_unverified', None)
         live = by_id.get(updated.get('id'))
         if live and updated.get('manual') is not True and live.get('fingerprint') == updated.get('fingerprint'):
-            # Refresh IP/name for DHCP, but never let unauthenticated mDNS swap the SSH user.
-            updated['ip'] = live['ip']
+            # Never silently rewrite IP or SSH user from unauthenticated mDNS; flag IP changes for SSH confirmation.
+            if live['ip'] != updated.get('ip'):
+                updated['ip_unverified'] = live['ip']
+                unverified_changes.append({
+                    'id': updated['id'],
+                    'name': updated['name'],
+                    'old_ip': updated.get('ip', ''),
+                    'new_ip': live['ip'],
+                })
             updated['name'] = live['name']
         updated_machines.append(updated)
     saved = dict(saved, machines=updated_machines)
@@ -1053,6 +1214,8 @@ def inventory():
         'self': me,
         'layout': saved,
         'layout_stale': layout_stale,
+        'unverified_changes': unverified_changes,
+        'monitors': monitors(),
         'devices': devices,
         'lan': links,
         'discovery_running': run(['systemctl', '--user', 'is-active', '--quiet', 'omarchy-glide-discovery.service']).returncode == 0,

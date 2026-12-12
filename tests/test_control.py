@@ -112,6 +112,7 @@ class GlideControlTests(unittest.TestCase):
                 ]},
                 {'CaptureStatus': 'Enabled'},
                 {'EmulationStatus': 'Enabled'},
+                {'HandoffLog': [{'ts': 1700000000, 'event': 'enter', 'peer': '10.0.0.12', 'edge': 'right'}]},
                 {'AuthorizedUpdated': {}},
             ]
             for ev in events:

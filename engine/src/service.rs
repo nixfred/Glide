@@ -7,12 +7,13 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
+    physical_reclaim::PhysicalReclaim,
 };
 use futures::StreamExt;
 use hickory_resolver::ResolveError;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, HandoffLogEntry,
+    IpcError, IpcListenerCreationError, Position, Status,
 };
 use log;
 use std::{
@@ -20,6 +21,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -72,6 +74,12 @@ pub struct Service {
     /// map from capture handle to connection info
     incoming_conn_info: HashMap<ClientHandle, Incoming>,
     next_trigger_handle: u64,
+    /// in-engine physical mouse/keyboard observer for instant local reclaim
+    physical_reclaim: PhysicalReclaim,
+    /// bounded recent handoff/ownership events (max 20)
+    handoff_log: VecDeque<HandoffLogEntry>,
+    /// whether the one-shot release-chord session toast has been shown
+    chord_hint_shown: bool,
 }
 
 #[derive(Debug)]
@@ -97,6 +105,21 @@ impl Service {
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
         let allowed_peer_ips = Arc::new(RwLock::new(config.allowed_peer_ips()));
+        // Expose optional exit_monitor preference to layer-shell capture backend.
+        if let Some(mon) = config.exit_monitor() {
+            unsafe { std::env::set_var("GLIDE_EXIT_MONITOR", mon) };
+        } else {
+            unsafe { std::env::remove_var("GLIDE_EXIT_MONITOR") };
+        }
+        if std::env::var("GLIDE_STRICT_BIND").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            && config.bind_address().is_unspecified()
+        {
+            return Err(ServiceError::Io(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "GLIDE_STRICT_BIND requires a non-unspecified bind_address",
+            )));
+        }
+
         // listener + connection
         let listener = LanMouseListener::new(
             config.port(),
@@ -141,6 +164,9 @@ impl Service {
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
+            physical_reclaim: PhysicalReclaim::start(),
+            handoff_log: VecDeque::with_capacity(20),
+            chord_hint_shown: false,
         };
         Ok(service)
     }
@@ -169,6 +195,11 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                reclaim = self.physical_reclaim.next() => {
+                    if reclaim.is_some() && !self.incoming_conns.is_empty() {
+                        self.emulation.take_local_ownership();
+                    }
+                }
                 changed = self.config.changed() => {
                     if let Err(e) = changed {
                         log::warn!("config reload error: {e}");
@@ -186,6 +217,11 @@ impl Service {
                 event = self.emulation.event() => self.handle_emulation_event(event),
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
+                reclaim = self.physical_reclaim.next() => {
+                    if reclaim.is_some() && !self.incoming_conns.is_empty() {
+                        self.emulation.take_local_ownership();
+                    }
+                }
                 changed = self.config.changed() => {
                     if let Err(e) = changed {
                         log::warn!("config reload error: {e}");
@@ -336,9 +372,11 @@ impl Service {
                 self.notify_frontend(FrontendEvent::IncomingControlInactive)
             }
             EmulationEvent::LocalOwnershipTaken => {
+                self.record_handoff("takeover", "local", "");
                 self.notify_frontend(FrontendEvent::LocalOwnershipTaken)
             }
             EmulationEvent::ConnectionAttempt { fingerprint } => {
+                self.record_handoff("rejected", &fingerprint[..fingerprint.len().min(11)], "");
                 self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
             }
             EmulationEvent::Entered {
@@ -346,6 +384,7 @@ impl Service {
                 pos,
                 fingerprint,
             } => {
+                self.record_handoff("enter", &addr.ip().to_string(), &format!("{pos}"));
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
                     self.add_incoming(addr, pos, fingerprint.clone());
@@ -360,6 +399,7 @@ impl Service {
             }
             EmulationEvent::Disconnected { addr } => {
                 if let Some(addr) = self.remove_incoming(addr) {
+                    self.record_handoff("disconnected", &addr.ip().to_string(), "");
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
                 }
             }
@@ -389,12 +429,27 @@ impl Service {
     fn handle_capture_event(&mut self, event: ICaptureEvent) {
         match event {
             ICaptureEvent::RemoteControlActive => {
+                self.record_handoff("remote_active", "outgoing", "");
+                if !self.chord_hint_shown {
+                    self.chord_hint_shown = true;
+                    let _ = Command::new("hyprctl")
+                        .args([
+                            "notify",
+                            "-1",
+                            "3500",
+                            "rgb(00f0ff)",
+                            "Glide: sharing active (Ctrl+Shift+Esc to return home)",
+                        ])
+                        .spawn();
+                }
                 self.notify_frontend(FrontendEvent::RemoteControlActive)
             }
             ICaptureEvent::RemoteControlInactive => {
+                self.record_handoff("remote_inactive", "outgoing", "");
                 self.notify_frontend(FrontendEvent::RemoteControlInactive)
             }
             ICaptureEvent::LocalOwnershipTaken => {
+                self.record_handoff("takeover", "local", "");
                 self.notify_frontend(FrontendEvent::LocalOwnershipTaken)
             }
             ICaptureEvent::CaptureBegin(handle) => {
@@ -452,8 +507,27 @@ impl Service {
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
         ));
+        self.notify_frontend(FrontendEvent::HandoffLog(
+            self.handoff_log.iter().cloned().collect(),
+        ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+    }
+
+    fn record_handoff(&mut self, event: &str, peer: &str, edge: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if self.handoff_log.len() >= 20 {
+            self.handoff_log.pop_front();
+        }
+        self.handoff_log.push_back(HandoffLogEntry {
+            ts,
+            event: event.to_owned(),
+            peer: peer.to_owned(),
+            edge: edge.to_owned(),
+        });
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;

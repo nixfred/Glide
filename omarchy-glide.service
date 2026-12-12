@@ -7,6 +7,7 @@ Upholds=omarchy-glide-idle.service
 
 [Service]
 Type=simple
+Environment=GLIDE_STRICT_BIND=1
 ExecStart=/usr/bin/systemd-inhibit --what=idle:sleep --mode=block --who=Glide '--why=Remote mouse control' %h/.local/bin/omarchy-glide-engine daemon
 KillSignal=SIGINT
 Restart=on-failure

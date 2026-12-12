@@ -104,6 +104,8 @@ def status():
         'peer': '',
         'position': 'left',
         'connected': False,
+        'peers': [],
+        'handoff_log': [],
         'error': '',
     }
     names = {peer['ip']: peer['name'] for peer in peer_targets()}
@@ -174,6 +176,8 @@ def status():
                         capture = event['CaptureStatus'] == 'Enabled'
                     if 'EmulationStatus' in event:
                         emulation = event['EmulationStatus'] == 'Enabled'
+                    if 'HandoffLog' in event and isinstance(event['HandoffLog'], list):
+                        result['handoff_log'] = event['HandoffLog']
                     if 'AuthorizedUpdated' in event:
                         result['ready'] = capture and emulation and any_active
                         break

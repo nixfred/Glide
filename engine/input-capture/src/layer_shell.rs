@@ -525,7 +525,20 @@ impl State {
 
     fn add_client(&mut self, pos: Position) {
         self.active_positions.insert(pos);
-        let outputs = get_output_configuration(self, pos);
+        let mut outputs = get_output_configuration(self, pos);
+        if let Ok(target) = std::env::var("GLIDE_EXIT_MONITOR") {
+            let target = target.trim();
+            if !target.is_empty() {
+                let filtered: Vec<_> = outputs
+                    .iter()
+                    .filter(|o| o.info.as_ref().is_some_and(|i| i.name == target))
+                    .cloned()
+                    .collect();
+                if !filtered.is_empty() {
+                    outputs = filtered;
+                }
+            }
+        }
 
         log::info!(
             "adding capture for position {pos} - using outputs: {:?}",

@@ -52,6 +52,7 @@ struct ConfigToml {
     bind_address: Option<IpAddr>,
     allowed_peer_ips: Option<Vec<IpAddr>>,
     peer_fingerprints: Option<HashMap<IpAddr, String>>,
+    exit_monitor: Option<String>,
     capture_backend: Option<CaptureBackend>,
     emulation_backend: Option<EmulationBackend>,
     port: Option<u16>,
@@ -460,6 +461,13 @@ impl Config {
             .as_ref()
             .and_then(|c| c.peer_fingerprints.clone())
             .unwrap_or_default()
+    }
+
+    pub fn exit_monitor(&self) -> Option<String> {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.exit_monitor.clone())
+            .filter(|s| !s.trim().is_empty())
     }
 
     /// optional input-capture backend override

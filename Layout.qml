@@ -10,9 +10,11 @@ Panel {
   id: root
   moduleName: "nixfred.glide"
   ipcTarget: "nixfred.glide"
-  property var daemonState: ({running: false, ready: false, connected: false, peer: "", error: ""})
-  property var inventory: ({self: {}, devices: [], layout: {machines: []}, lan: [], discovery_running: true})
+  property var daemonState: ({running: false, ready: false, connected: false, peer: "", peers: [], handoff_log: [], error: ""})
+  property var inventory: ({self: {}, devices: [], layout: {machines: []}, lan: [], monitors: [], unverified_changes: [], discovery_running: true})
   property var draft: []
+  property var snapshots: []
+  property string activeTab: "nearby"
   property string selected: ""
   property bool dirty: false
   property bool dragging: false
@@ -27,9 +29,17 @@ Panel {
   property string applyRawOut: ""
   readonly property string helper: decodeURIComponent(Qt.resolvedUrl("scripts/glide-control.py").toString().replace(/^file:\/\//, ""))
   readonly property string networkHelper: decodeURIComponent(Qt.resolvedUrl("scripts/network.py").toString().replace(/^file:\/\//, ""))
-  readonly property bool busy: apply.running || control.running
+  readonly property bool busy: apply.running || control.running || confirmIpsProcess.running || restoreSnapProcess.running
   readonly property string statusText: daemonState.error ? "Needs attention" : !daemonState.running ? "Paused" : daemonState.connected ? "Connected" : daemonState.ready ? "Ready to glide" : "Ready"
-  readonly property string bannerText: message !== "" ? message : (daemonState.error || "")
+  readonly property var unverifiedChanges: inventory.unverified_changes || []
+  readonly property string peerSummaryText: {
+    var ps = daemonState.peers || []
+    if (ps.length > 0) {
+      return ps.map(function(p) { return (p.alive ? "● " : "○ ") + (p.name || p.position) }).join("   ")
+    }
+    return daemonState.peer ? ("PAIRED  /  " + daemonState.peer.toUpperCase()) : "LAN ONLY  /  ENCRYPTED"
+  }
+  readonly property string bannerText: message !== "" ? message : (daemonState.error || (unverifiedChanges.length > 0 ? ("Unverified LAN address change for " + unverifiedChanges.map(function(c) { return c.name + " (" + c.new_ip + ")" }).join(", ") + ". Confirm via SSH before applying.") : ""))
   readonly property bool bannerFailed: message !== "" ? failed : !!daemonState.error
   readonly property var selectedMachine: draft.find(function(n) { return n.id === root.selected }) || inventory.devices.find(function(n) { return n.id === root.selected }) || null
   readonly property bool selectedInLayout: draft.some(function(n) { return n.id === root.selected })
@@ -40,6 +50,33 @@ Panel {
   implicitHeight: button.implicitHeight
 
   function refresh() { if (!poll.running) poll.running = true }
+  function loadSnapshots() { if (!snapshotsProcess.running) snapshotsProcess.running = true }
+  function confirmAddresses() {
+    if (busy) return
+    message = "Verifying address changes over SSH…"; failed = false
+    confirmIpsProcess.running = true
+  }
+  function restoreSnapshot(name) {
+    if (busy) return
+    message = "Restoring snapshot…"; failed = false
+    restoreSnapProcess.command = ["python3", networkHelper, "restore-snapshot", name]
+    restoreSnapProcess.running = true
+  }
+  function cycleExitMonitor() {
+    var mons = inventory.monitors || []
+    if (mons.length < 2) return
+    var next = JSON.parse(JSON.stringify(draft))
+    var idx = next.findIndex(function(n) { return n.id === root.inventory.self.id })
+    if (idx < 0) return
+    var cur = next[idx].exit_monitor || ""
+    var pos = mons.indexOf(cur)
+    var nxt = (pos < 0) ? mons[0] : (pos + 1 < mons.length ? mons[pos + 1] : "")
+    if (nxt) next[idx].exit_monitor = nxt
+    else delete next[idx].exit_monitor
+    draft = next
+    dirty = true
+    content.forceActiveFocus()
+  }
   function scan() {
     if (dragging || apply.running) return
     if (scanProcess.running) { scanPending = true; return }
@@ -167,6 +204,44 @@ Panel {
     function moveSelected(dx: int, dy: int): void { root.nudge(dx, dy) }
     function applyLayout(): void { root.saveLayout() }
     function resetDraft(): void { root.reloadDraft() }
+  }
+  Process {
+    id: snapshotsProcess
+    command: ["python3", root.networkHelper, "snapshots"]
+    stdout: StdioCollector { onStreamFinished: { try { var r = JSON.parse(text); if (r.ok) root.snapshots = r.result || [] } catch(e) {} } }
+  }
+  Process {
+    id: confirmIpsProcess
+    command: ["python3", root.networkHelper, "confirm-addresses"]
+    stdout: StdioCollector { onStreamFinished: {
+      try {
+        var r = JSON.parse(text)
+        if (!r.ok) { root.message = r.error || "Address confirmation failed."; root.failed = true }
+        else {
+          var c = (r.result.confirmed || []).length
+          var f = (r.result.failed || []).length
+          if (f > 0) {
+            root.message = "Confirmed " + c + "; failed: " + r.result.failed.map(function(x) { return x.name }).join(", ")
+            root.failed = true
+          } else {
+            root.message = c > 0 ? ("Verified " + c + " address change(s) over SSH. Apply layout to sync.") : "No address changes to confirm."
+            root.failed = false
+          }
+        }
+      } catch(e) { root.message = "Could not read confirmation result."; root.failed = true }
+      root.scan()
+    } }
+  }
+  Process {
+    id: restoreSnapProcess
+    stdout: StdioCollector { onStreamFinished: {
+      try {
+        var r = JSON.parse(text)
+        if (!r.ok) { root.message = r.error || "Snapshot restore failed."; root.failed = true }
+        else { root.dirty = false; root.message = "Snapshot restored locally."; root.failed = false }
+      } catch(e) { root.message = "Could not read restore result."; root.failed = true }
+      root.scan(); root.refresh(); root.loadSnapshots()
+    } }
   }
   Process {
     id: poll
@@ -349,7 +424,7 @@ Panel {
               anchors.right: parent.right
             }
             Label {
-              text: root.daemonState.peer ? ("PAIRED  /  " + root.daemonState.peer.toUpperCase()) : "LAN ONLY  /  ENCRYPTED"
+              text: root.peerSummaryText
               color: Qt.alpha(Commons.Color.foreground, 0.55)
               font.pixelSize: Style.font.caption
               maximumLineCount: 1
@@ -359,7 +434,7 @@ Panel {
           Action { text: root.daemonState.running ? "Pause" : "Resume"; enabled: !root.busy; onClicked: root.act("toggle") }
         }
       }
-      Label { Layout.fillWidth: true; text: "Drag machines to match your desk. Cross an edge to share your keyboard and mouse; move the sending machine's own mouse or press its keyboard to return home." }
+      Label { Layout.fillWidth: true; text: "Drag machines to match your desk. Cross an edge to share; move the receiving machine's own mouse/keyboard or press Ctrl+Shift+Esc to return home." }
       Item {
         id: board
         Layout.fillWidth: true
@@ -495,28 +570,37 @@ Panel {
         Action { text: "↓"; enabled: root.selectedInLayout && !root.busy; onClicked: root.nudge(0, 1) }
         Action { text: "→"; enabled: root.selectedInLayout && !root.busy; onClicked: root.nudge(1, 0) }
         Item { Layout.fillWidth: true }
+        Action {
+          visible: root.selected === root.inventory.self.id && (root.inventory.monitors || []).length > 1
+          text: "Exit: " + ((root.selectedMachine && root.selectedMachine.exit_monitor) ? root.selectedMachine.exit_monitor : "Auto")
+          enabled: !root.busy
+          onClicked: root.cycleExitMonitor()
+        }
         Action { text: "Install & authorize"; enabled: root.selectedCanAuthorize && !root.busy; onClicked: root.authorize() }
         Action { text: "Remove"; enabled: root.selectedInLayout && root.selected !== root.inventory.self.id && !root.busy; onClicked: root.removeSelected() }
         Action { visible: root.selectedIsManualPeer; text: "Forget"; enabled: !root.selectedInLayout && !root.selectedInSavedLayout && !root.busy; onClicked: root.forgetSelected() }
       }
       RowLayout {
         Layout.fillWidth: true
-        Label { text: "Nearby Omarchy machines"; font.bold: true }
-        Label { text: "Private LAN · active sessions"; color: Qt.alpha(Commons.Color.foreground, 0.6) }
+        Action { text: "Nearby"; selected: root.activeTab === "nearby"; onClicked: root.activeTab = "nearby" }
+        Action { text: "Log (" + (root.daemonState.handoff_log || []).length + ")"; selected: root.activeTab === "log"; onClicked: { root.activeTab = "log"; root.refresh() } }
+        Action { text: "Snapshots"; selected: root.activeTab === "snapshots"; onClicked: { root.activeTab = "snapshots"; root.loadSnapshots() } }
         Item { Layout.fillWidth: true }
+        Action { visible: root.unverifiedChanges.length > 0; text: "Confirm IPs"; enabled: !root.busy; onClicked: root.confirmAddresses() }
         Action { text: "Add by address"; enabled: !root.busy; onClicked: root.addByAddress() }
         Action { text: scanProcess.running ? "Scanning…" : "Scan LAN"; enabled: !scanProcess.running && !root.busy; onClicked: root.scan() }
       }
       Flickable {
         Layout.fillWidth: true
-        Layout.preferredHeight: Math.min(nearby.implicitHeight, Style.space(104))
+        Layout.preferredHeight: Math.min(Math.max(nearby.implicitHeight, logList.implicitHeight, snapList.implicitHeight), Style.space(104))
         clip: true
         contentWidth: width
-        contentHeight: nearby.implicitHeight
+        contentHeight: root.activeTab === "nearby" ? nearby.implicitHeight : root.activeTab === "log" ? logList.implicitHeight : snapList.implicitHeight
         interactive: contentHeight > height
         boundsBehavior: Flickable.StopAtBounds
         Flow {
           id: nearby
+          visible: root.activeTab === "nearby"
           width: parent.width
           spacing: Style.space(6)
           Repeater {
@@ -534,6 +618,55 @@ Panel {
             text: root.inventory.discovery_running === false
               ? "LAN discovery service is not running (omarchy-glide-discovery.service)."
               : "No other active Glide sessions found. Install Glide and log in on each machine, or use Add by address for another subnet."
+          }
+        }
+        Column {
+          id: logList
+          visible: root.activeTab === "log"
+          width: parent.width
+          spacing: Style.space(3)
+          Repeater {
+            model: (root.daemonState.handoff_log || []).slice().reverse()
+            Label {
+              required property var modelData
+              width: logList.width
+              font.pixelSize: Style.font.caption
+              color: Qt.alpha(Commons.Color.foreground, 0.8)
+              text: new Date(modelData.ts * 1000).toLocaleTimeString() + "  ·  " + modelData.event + (modelData.peer ? ("  (" + modelData.peer + (modelData.edge ? " / " + modelData.edge : "") + ")") : "")
+            }
+          }
+          Label {
+            width: logList.width
+            visible: (root.daemonState.handoff_log || []).length === 0
+            font.pixelSize: Style.font.caption
+            color: Qt.alpha(Commons.Color.foreground, 0.6)
+            text: "No handoff events recorded yet."
+          }
+        }
+        Column {
+          id: snapList
+          visible: root.activeTab === "snapshots"
+          width: parent.width
+          spacing: Style.space(4)
+          Repeater {
+            model: root.snapshots
+            RowLayout {
+              required property var modelData
+              width: snapList.width
+              Label {
+                Layout.fillWidth: true
+                font.pixelSize: Style.font.caption
+                text: new Date(modelData.ts * 1000).toLocaleString() + "  ·  " + modelData.machines + " machine(s)  ·  " + modelData.sha256
+              }
+              Action { text: "Restore"; enabled: !root.busy; onClicked: root.restoreSnapshot(modelData.name) }
+            }
+          }
+          Label {
+            width: snapList.width
+            visible: root.snapshots.length === 0
+            font.pixelSize: Style.font.caption
+            color: Qt.alpha(Commons.Color.foreground, 0.6)
+            text: "No saved layout snapshots yet."
           }
         }
       }

@@ -16,7 +16,11 @@ def _pause_terminal():
 
 def main():
     parser = argparse.ArgumentParser(description='Glide LAN discovery and authenticated machine layout')
-    parser.add_argument('action', choices=['inventory', 'identity', 'snapshot', 'validate', 'apply', 'restore', 'deploy', 'authorize', 'add-peer', 'remove-peer'])
+    parser.add_argument('action', choices=[
+        'inventory', 'identity', 'snapshot', 'snapshots', 'restore-snapshot',
+        'confirm-addresses', 'validate', 'apply', 'restore', 'deploy',
+        'authorize', 'add-peer', 'remove-peer',
+    ])
     parser.add_argument('device', nargs='?')
     parser.add_argument('user', nargs='?')
     args = parser.parse_args()
@@ -84,8 +88,14 @@ def main():
         if failed:
             sys.exit(1)
         return
-    if args.action in ('inventory', 'identity'):
-        result = {'inventory': inventory, 'identity': identity}[args.action]()
+    if args.action in ('inventory', 'identity', 'snapshots'):
+        result = {'inventory': inventory, 'identity': identity, 'snapshots': list_snapshots}[args.action]()
+    elif args.action == 'confirm-addresses':
+        with layout_lock():
+            result = confirm_addresses()
+    elif args.action == 'restore-snapshot':
+        with layout_lock():
+            result = restore_snapshot(args.device)
     elif args.action == 'snapshot':
         with layout_lock():
             result = snapshot()

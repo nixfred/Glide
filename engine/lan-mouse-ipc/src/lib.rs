@@ -179,7 +179,17 @@ pub struct ClientState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffLogEntry {
+    pub ts: u64,
+    pub event: String,
+    pub peer: String,
+    pub edge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FrontendEvent {
+    /// Bounded recent handoff/ownership log (newest last, max 20).
+    HandoffLog(Vec<HandoffLogEntry>),
     /// A remote handoff is active on this host.
     RemoteControlActive,
     /// No remote handoff is active on this host.
